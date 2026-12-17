@@ -1,0 +1,18 @@
+services:
+  tor:
+    build: ./docker/tor
+    restart: unless-stopped
+    # SOCKS stays on the compose network. Nothing is published to the host.
+
+  vantage:
+    build: .
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./data:/data
+    environment:
+      VANTAGE_DATA: /data
+      TOR_SOCKS_PROXY: socks5h://tor:9050
+    depends_on:
+      - tor
+    restart: unless-stopped

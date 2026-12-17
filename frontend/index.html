@@ -1,0 +1,319 @@
+<!DOCTYPE html>
+<html lang="he" dir="rtl">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Vantage</title>
+  <link rel="icon" href="/static/favicon.svg" />
+  <link rel="stylesheet" href="/static/vendor/leaflet/leaflet.css" />
+  <link rel="stylesheet" href="/static/css/app.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <img class="mark" src="/static/favicon.svg" alt="" />
+      <div>
+        <div class="brand-name">VANTAGE</div>
+        <div class="brand-sub" data-i18n="brandSub">שולחן חקירה</div>
+      </div>
+    </div>
+    <select id="case-select" class="case-select" aria-label="case"></select>
+    <button id="new-case" class="ghost" data-i18n="newCase">תיק חדש</button>
+    <div class="switch" role="tablist">
+      <button id="tab-collection" class="active" data-i18n="collection">ליקוט ראיות</button>
+      <button id="tab-processing" data-i18n="processing">עיבוד וזיקוק</button>
+    </div>
+    <div class="top-actions">
+      <span id="tor-pill" class="pill warn" data-i18n="torOff">רשת גלויה בלבד</span>
+      <button id="lang-toggle" class="ghost" data-i18n="lang">EN</button>
+      <button id="open-settings" class="ghost" data-i18n="settings">הגדרות</button>
+    </div>
+  </header>
+  <div id="llm-banner" class="banner hidden" data-i18n="banner"></div>
+
+  <section id="ws-collection" class="workspace">
+    <div class="collection-grid">
+      <article class="panel composer">
+        <div class="panel-head">
+          <div>
+            <div class="kicker" data-i18n="leadKicker">קצה חוט</div>
+            <h2 data-i18n="leadTitle">סוכן ליקוט</h2>
+          </div>
+        </div>
+        <div class="panel-body">
+          <label for="lead" data-i18n="leadLabel">אדם, ארגון, דומיין, אירוע, מקום, כינוי או שאלה</label>
+          <textarea id="lead" data-i18n-placeholder="leadPh" placeholder="לדוגמה: iana.org או הספרייה הלאומית"></textarea>
+          <label for="budget" data-i18n="budget">תקציב צעדים</label>
+          <input id="budget" class="text-input" type="number" min="1" max="30" value="8" />
+          <div class="kicker" style="margin-top:12px" data-i18n="sources">מקורות פעילים</div>
+          <div id="source-groups" class="groups"></div>
+          <p class="muted" style="margin-top:8px" data-i18n="darkNote"></p>
+          <button id="start-collect" class="primary" style="margin-top:10px" data-i18n="start">התחל ליקוט</button>
+        </div>
+      </article>
+
+      <article class="panel manual">
+        <div class="panel-head">
+          <div>
+            <div class="kicker" data-i18n="manualKicker">הוספה ידנית</div>
+            <h2 data-i18n="manualTitle">חומרים</h2>
+          </div>
+          <div class="tabs">
+            <button class="tiny active" data-manual="file" data-i18n="tabFile">קובץ</button>
+            <button class="tiny" data-manual="url" data-i18n="tabUrl">כתובת</button>
+            <button class="tiny" data-manual="note" data-i18n="tabNote">הערה</button>
+          </div>
+        </div>
+        <div class="panel-body">
+          <div id="manual-file-panel">
+            <div id="drop" class="drop" data-i18n="drop">גררו לכאן PNG, JPG, WEBP, PDF, TXT, CSV או JSON</div>
+            <input id="manual-file" class="hidden" type="file" accept=".png,.jpg,.jpeg,.webp,.pdf,.txt,.csv,.json" />
+          </div>
+          <div id="manual-url-panel" class="hidden">
+            <input id="manual-url" class="text-input" style="width:100%" placeholder="https://" />
+            <button id="fetch-url" class="primary" style="margin-top:8px" data-i18n="fetchUrl">שלוף לתוך התיק</button>
+          </div>
+          <div id="manual-note-panel" class="hidden">
+            <input id="note-title" class="text-input" style="width:100%" />
+            <textarea id="manual-text" data-i18n-placeholder="notePh"></textarea>
+            <button id="save-note" class="primary" data-i18n="saveNote">שמור הערה</button>
+          </div>
+        </div>
+      </article>
+
+      <article class="panel activity">
+        <div class="panel-head">
+          <div>
+            <div class="kicker" data-i18n="activityKicker">זרם פעילות</div>
+            <h2 data-i18n="activityTitle">מה הסוכן עשה</h2>
+          </div>
+          <span id="run-status" class="muted"></span>
+        </div>
+        <div class="panel-body">
+          <div id="activity-list" class="stream"><p class="empty" data-i18n="emptyActivity">עדיין אין ריצה. הזינו קצה חוט.</p></div>
+        </div>
+      </article>
+
+      <article class="panel inbox">
+        <div class="panel-head">
+          <div>
+            <div class="kicker" data-i18n="inboxKicker">אינדיקציות שנאספו</div>
+            <h2 data-i18n="inboxTitle">תיבת חומר גולמי</h2>
+          </div>
+          <input id="inbox-filter" class="text-input" data-i18n-placeholder="filterPh" placeholder="סינון" />
+        </div>
+        <div class="panel-body">
+          <div id="inbox-list" class="list"><p class="empty" data-i18n="emptyInbox">התיבה ריקה.</p></div>
+        </div>
+      </article>
+    </div>
+  </section>
+
+  <section id="ws-processing" class="workspace hidden">
+    <div class="processing-grid">
+      <aside class="panel">
+        <div class="panel-head">
+          <div>
+            <div class="kicker" data-i18n="railKicker">בחירה</div>
+            <h2 data-i18n="railTitle">חומר לעיבוד</h2>
+          </div>
+        </div>
+        <div class="panel-body">
+          <div id="selection-list" class="list"></div>
+        </div>
+      </aside>
+
+      <section class="panel">
+        <div class="lab-tabs">
+          <button class="active" data-lab="map" data-i18n="mapTab">מפה</button>
+          <button data-lab="media" data-i18n="mediaTab">מדיה ומסמכים</button>
+          <button data-lab="tech" data-i18n="techTab">טכני</button>
+          <button data-lab="evidence" data-i18n="evidenceTab">ראיות וגרף</button>
+        </div>
+
+        <div id="lab-map" class="lab active">
+          <div class="row">
+            <div class="kicker" data-i18n="geoKicker">גיאו־אנליטיקה</div>
+            <div class="seg">
+              <button class="active" data-mode="pan" data-i18n="modePan">ניווט</button>
+              <button data-mode="reverse" data-i18n="modeReverse">גיאוקוד הפוך</button>
+              <button data-mode="measure" data-i18n="modeMeasure">מדידה</button>
+              <button data-mode="solar" data-i18n="modeSolar">נעיצת שמש</button>
+            </div>
+          </div>
+          <div id="map"></div>
+          <div class="legend">
+            <span><i class="swatch sun"></i><span data-i18n="solar">שמש וצל</span></span>
+            <span><i class="swatch shadow"></i>shadow</span>
+          </div>
+          <div class="map-controls">
+            <div class="subpanel">
+              <label data-i18n="searchPlace">חיפוש מקום</label>
+              <div class="row">
+                <input id="place-query" class="text-input grow" />
+                <button id="geocode-run" class="tiny" data-i18n="geocode">אתר</button>
+              </div>
+              <div class="row">
+                <input id="pin-lat" class="text-input" placeholder="lat" />
+                <input id="pin-lon" class="text-input" placeholder="lon" />
+              </div>
+              <label data-i18n="overpass">רמז חזותי ב־OSM</label>
+              <input id="overpass-query" class="text-input" style="width:100%" data-i18n-placeholder="overpassPh" />
+              <div class="row">
+                <input id="overpass-radius" class="text-input" type="number" value="800" />
+                <button id="overpass-run" class="tiny" data-i18n="runOverpass">חפש על המפה</button>
+              </div>
+              <p id="overpass-readout" class="readout muted"></p>
+            </div>
+            <div class="subpanel">
+              <div class="kicker" data-i18n="solar">שמש וצל</div>
+              <label data-i18n="date">תאריך</label>
+              <input id="solar-date" class="text-input" type="date" value="2024-06-21" />
+              <label data-i18n="time">שעה</label>
+              <input id="solar-time" class="text-input" type="time" value="11:00" />
+              <label data-i18n="tz">אזור זמן</label>
+              <input id="solar-tz" class="text-input" value="Asia/Jerusalem" />
+              <label data-i18n="height">גובה עצם (מ׳)</label>
+              <input id="solar-height" class="text-input" type="number" value="10" />
+              <button id="solar-run" class="tiny" data-i18n="computeSolar">חשב וצייר</button>
+              <p id="solar-readout" class="readout"></p>
+              <p id="measure-readout" class="readout"></p>
+              <div class="kicker" style="margin-top:8px" data-i18n="sat">לוויין</div>
+              <div class="row">
+                <button id="base-osm" class="tiny active" data-i18n="baseOsm">מפה</button>
+                <button id="base-sat" class="tiny" data-i18n="baseSat">לוויין בסיס</button>
+              </div>
+              <label><input id="gibs-toggle" type="checkbox" /> <span data-i18n="gibs">NASA GIBS</span></label>
+              <input id="gibs-date" class="text-input" type="date" />
+              <label data-i18n="opacity">שקיפות</label>
+              <input id="gibs-opacity" type="range" min="0.1" max="1" step="0.05" value="0.75" />
+              <button id="earth-run" class="tiny" data-i18n="earth">תצוגת Sentinel-2</button>
+              <img id="earth-preview" alt="" class="hidden" style="width:100%;margin-top:8px;border-radius:8px" />
+            </div>
+          </div>
+        </div>
+
+        <div id="lab-media" class="lab">
+          <div class="tabs">
+            <button class="tiny active" data-media="images" data-i18n="images">תמונות</button>
+            <button class="tiny" data-media="docs" data-i18n="docs">מסמכים</button>
+          </div>
+          <div id="media-images">
+            <select id="image-select" class="select" style="width:100%"></select>
+            <div class="row" style="margin:8px 0">
+              <label><span data-i18n="zoom">זום</span> <input id="zoom" type="range" min="1" max="4" step="0.1" value="1" /></label>
+              <label><span data-i18n="contrast">ניגודיות</span> <input id="contrast" type="range" min="0.4" max="2.2" step="0.05" value="1" /></label>
+              <label><span data-i18n="brightness">בהירות</span> <input id="brightness" type="range" min="0.4" max="2.2" step="0.05" value="1" /></label>
+            </div>
+            <div class="forensics-grid">
+              <div>
+                <div class="muted" data-i18n="original">מקור</div>
+                <div class="frame"><img id="forensics-original" alt="" /></div>
+              </div>
+              <div>
+                <div class="muted" data-i18n="ela">ניתוח רמת שגיאה</div>
+                <div class="frame"><img id="forensics-ela" alt="" /></div>
+              </div>
+            </div>
+            <div class="row" style="margin-top:8px">
+              <button id="ocr-run" class="tiny" data-i18n="ocr">OCR</button>
+              <button id="dup-run" class="tiny" data-i18n="duplicates">כפילויות pHash</button>
+              <button id="gps-map" class="tiny" data-i18n="showMap">הצג במפה</button>
+            </div>
+            <table id="exif-table"></table>
+            <p id="ocr-text" class="detail"></p>
+            <p id="dup-text" class="readout"></p>
+          </div>
+          <div id="media-docs" class="hidden">
+            <select id="doc-select" class="select" style="width:100%"></select>
+            <table id="doc-meta"></table>
+            <div id="doc-text" class="detail"></div>
+          </div>
+        </div>
+
+        <div id="lab-tech" class="lab">
+          <div class="kicker" data-i18n="techKicker">מפקח טכני</div>
+          <input id="tech-query" class="text-input" style="width:100%" data-i18n-placeholder="techPh" />
+          <div id="tech-tools" class="tool-groups" style="margin-top:8px"></div>
+          <div id="tech-result" class="subpanel" style="margin-top:8px"></div>
+        </div>
+
+        <div id="lab-evidence" class="lab">
+          <div class="kicker" data-i18n="evidenceKicker">זיקוק</div>
+          <label data-i18n="statement">טענה</label>
+          <textarea id="evidence-statement"></textarea>
+          <div class="row">
+            <label><span data-i18n="status">סטטוס</span>
+              <select id="evidence-status" class="select">
+                <option value="hypothesis" data-i18n="hypothesis">השערה</option>
+                <option value="supported" data-i18n="supported">נתמך</option>
+                <option value="contradicted" data-i18n="contradicted">סותר</option>
+                <option value="manual" data-i18n="manual">מאומת ידנית</option>
+              </select>
+            </label>
+            <label><span data-i18n="confidence">ביטחון</span> <input id="evidence-confidence" type="range" min="0" max="100" value="40" /></label>
+          </div>
+          <label data-i18n="notes">הערות אנליסט</label>
+          <textarea id="evidence-notes"></textarea>
+          <p class="muted" data-i18n="manualNote"></p>
+          <button id="evidence-save" class="primary" data-i18n="saveEvidence">קדם לראיה</button>
+          <div id="evidence-list" class="list" style="margin-top:10px"></div>
+          <h3 data-i18n="contradictions">סתירות</h3>
+          <div id="contradiction-list" class="list"></div>
+          <h3 data-i18n="graph">גרף ישויות</h3>
+          <div id="graph"></div>
+          <h3 data-i18n="timeline">ציר זמן</h3>
+          <div id="timeline" class="timeline"></div>
+        </div>
+      </section>
+
+      <aside class="panel">
+        <div class="panel-head">
+          <div>
+            <div class="kicker" data-i18n="analystKicker">אנליסט שותף</div>
+            <h2>Vantage</h2>
+          </div>
+        </div>
+        <div class="panel-body">
+          <div id="analyst-log" class="analyst-log"></div>
+          <label data-i18n="ask">שאלה על החומר שנבחר</label>
+          <textarea id="analyst-question"></textarea>
+          <div class="row">
+            <button id="analyst-send" class="primary" data-i18n="send">שאל</button>
+            <button id="analyst-tool" class="ghost hidden" data-i18n="runSuggested">הרץ את הכלי המוצע</button>
+          </div>
+        </div>
+      </aside>
+    </div>
+  </section>
+
+  <dialog id="settings-modal">
+    <div class="modal-head">
+      <h2 data-i18n="settingsTitle">מנוע שפה וחיבורים</h2>
+      <button id="close-settings" class="ghost" data-i18n="close">סגור</button>
+    </div>
+    <div class="modal-body">
+      <p class="muted" data-i18n="settingsLead"></p>
+      <div id="preset-list" class="presets"></div>
+      <div class="form-grid">
+        <label><span data-i18n="apiKey">מפתח API</span><input id="set-key" class="text-input" type="password" autocomplete="off" /></label>
+        <label><span data-i18n="model">מודל</span><input id="set-model" class="text-input" /></label>
+        <label><span data-i18n="base">כתובת בסיס</span><input id="set-base" class="text-input" /></label>
+        <label><span data-i18n="torProxy">פרוקסי Tor SOCKS</span><input id="set-tor" class="text-input" placeholder="socks5h://127.0.0.1:9050" /></label>
+        <label><span data-i18n="searx">SearXNG</span><input id="set-searx" class="text-input" /></label>
+        <label><span data-i18n="abuse">abuse.ch</span><input id="set-abuse" class="text-input" type="password" autocomplete="off" /></label>
+        <label><span data-i18n="sanctions">OpenSanctions</span><input id="set-sanctions" class="text-input" type="password" autocomplete="off" /></label>
+      </div>
+      <div class="row" style="margin-top:12px">
+        <button id="test-llm" class="ghost" data-i18n="test">בדיקת חיבור</button>
+        <button id="ollama-models" class="ghost" data-i18n="models">אתר מודלים מקומיים</button>
+        <button id="save-settings" class="primary" data-i18n="save">שמור</button>
+      </div>
+      <p id="settings-status" class="readout"></p>
+    </div>
+  </dialog>
+  <div id="toast" class="toast hidden"></div>
+  <script src="/static/vendor/leaflet/leaflet.js"></script>
+  <script type="module" src="/static/js/app.js"></script>
+</body>
+</html>
