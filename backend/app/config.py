@@ -5,12 +5,12 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-VERSION = "1.0.0"
+VERSION = "2.0.0"
 APP_NAME = "Vantage"
 DEFAULT_PORT = 8080
 
 # Identifies this local workstation to public APIs. Nominatim requires a UA.
-USER_AGENT = "VantageOSINT/1.0 (local research workstation; +http://localhost:8080)"
+USER_AGENT = "VantageOSINT/2.0 (local research workstation; +http://localhost:8080)"
 SEC_USER_AGENT = "VantageOSINT/1.0 local-research@localhost"
 ROBOTS_AGENT = "VantageOSINT"
 

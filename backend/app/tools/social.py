@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import re
 
-from backend.app.parsers import parse_github_repos, parse_github_users, parse_hn, parse_reddit, parse_telegram
+from backend.app.config import USER_AGENT
+from backend.app.parsers import parse_github_repos, parse_github_users, parse_hn, parse_reddit, parse_reddit_rss, parse_telegram
 from backend.app.tools.util import http_failure, pivot, readable, require
 from backend.app.types import ToolSpec, fail_result, ok_result
 
@@ -132,24 +133,44 @@ async def reddit_search(args: dict, ctx):
     query = require(args, "query")
     if not query:
         return fail_result("reddit_search", "missing query")
+    headers = {"Accept": "application/json", "User-Agent": USER_AGENT}
     resp = await ctx.http.request(
         "GET",
         "https://www.reddit.com/search.json",
         params={"q": query, "limit": 8, "sort": "relevance"},
-        timeout=20,
+        timeout=12,
         cache_ttl=1800,
-        min_interval=1.0,
-        headers={"Accept": "application/json", "User-Agent": "vantage-osint/1.0 (local research; +http://localhost:8080)"},
+        min_interval=0.4,
+        headers=headers,
     )
-    if resp.status in {403, 429}:
-        return fail_result("reddit_search", f"Reddit refused the request (HTTP {resp.status})", source_url=resp.url)
-    failed = http_failure("reddit_search", resp, "https://www.reddit.com/search.json")
-    if failed:
-        return failed
-    try:
-        rows = parse_reddit(resp.json())
-    except ValueError:
-        return fail_result("reddit_search", "Reddit returned non-JSON", source_url=resp.url)
+    rows = []
+    source = resp.url
+    engine = "reddit_json"
+    if resp.ok:
+        try:
+            rows = parse_reddit(resp.json())
+        except ValueError:
+            rows = []
+    if not rows:
+        rss = await ctx.http.request(
+            "GET",
+            "https://www.reddit.com/search.rss",
+            params={"q": query, "sort": "relevance"},
+            timeout=12,
+            cache_ttl=1800,
+            min_interval=0.4,
+            headers={"Accept": "application/rss+xml, application/xml", "User-Agent": USER_AGENT},
+        )
+        if rss.ok:
+            rows = parse_reddit_rss(rss.text)
+            source = rss.url
+            engine = "reddit_rss"
+        elif not resp.ok:
+            return fail_result(
+                "reddit_search",
+                f"Reddit refused the request (HTTP {resp.status or rss.status})",
+                source_url=rss.url or resp.url,
+            )
     entities = []
     for row in rows:
         if row.get("author"):
@@ -158,9 +179,9 @@ async def reddit_search(args: dict, ctx):
         "reddit_search",
         f"Reddit {query}",
         f"{len(rows)} posts",
-        text=readable(rows, intro=f"Reddit public search for {query}"),
-        source_url=resp.url,
-        facts={"count": len(rows)},
+        text=readable(rows, intro=f"Reddit public search for {query} via {engine}"),
+        source_url=source,
+        facts={"count": len(rows), "engine": engine},
         rows=rows,
         entities=entities,
     )
@@ -226,7 +247,7 @@ TOOLS = [
         group="social",
         title_he="Reddit",
         title_en="Reddit",
-        description="Search public Reddit posts through the JSON endpoint.",
+        description="Search public Reddit posts. Uses a descriptive User-Agent and falls back to the RSS search feed.",
         parameters={"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"], "additionalProperties": False},
         fn=reddit_search,
     ),

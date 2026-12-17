@@ -14,12 +14,14 @@ from backend.app.parsers import (
     parse_earth_search,
     parse_nominatim,
     parse_overpass,
+    parse_photon,
 )
 from backend.app.solar import measure, shadow_endpoints
 from backend.app.tools.util import readable, require
 from backend.app.types import ToolSpec, fail_result, ok_result
 
 _NOMINATIM = "https://nominatim.openstreetmap.org"
+_PHOTON = "https://photon.komoot.io"
 _OVERPASS_HOSTS = (
     "https://overpass-api.de/api/interpreter",
     "https://lz4.overpass-api.de/api/interpreter",
@@ -34,26 +36,7 @@ def _float(args: dict, key: str):
         return None
 
 
-async def geocode(args: dict, ctx):
-    query = require(args, "query")
-    if not query:
-        return fail_result("geocode", "missing query")
-    lang = "he,en" if ctx.locale == "he" else "en,he"
-    resp = await ctx.http.request(
-        "GET",
-        _NOMINATIM + "/search",
-        params={"q": query, "format": "json", "addressdetails": 1, "limit": 5},
-        timeout=20,
-        cache_ttl=7 * 86400,
-        min_interval=1.1,
-        headers={"Accept": "application/json", "Accept-Language": lang},
-    )
-    if resp.error or resp.status >= 400:
-        return fail_result("geocode", resp.error or f"HTTP {resp.status}", source_url=resp.url)
-    try:
-        rows = parse_nominatim(resp.json())
-    except ValueError:
-        return fail_result("geocode", "Nominatim returned non-JSON", source_url=resp.url)
+def _place_payload(tool: str, title: str, rows: list[dict], source_url: str, provider: str, query: str = ""):
     entities = []
     relations = []
     for row in rows[:3]:
@@ -62,17 +45,80 @@ async def geocode(args: dict, ctx):
         entities.append({"type": "place", "value": place})
         entities.append({"type": "coordinate", "value": coord})
         relations.append({"src_type": "place", "src": place, "dst_type": "coordinate", "dst": coord, "rel": "located_at"})
+    summary = rows[0]["display_name"] if len(rows) == 1 else f"{len(rows)} places"
     return ok_result(
-        "geocode",
-        f"גיאוקוד: {query}",
-        f"{len(rows)} places",
-        text=readable(rows, intro=f"Nominatim results for {query}"),
-        source_url=resp.url,
-        facts={"count": len(rows), "query": query},
+        tool,
+        title,
+        summary,
+        text=readable(rows, intro=f"{provider} results"),
+        source_url=source_url,
+        facts={"count": len(rows), "query": query, "geocoder": provider, "lat": rows[0]["lat"] if rows else None, "lon": rows[0]["lon"] if rows else None},
         rows=rows,
         entities=entities,
         relations=relations,
     )
+
+
+async def _nominatim(ctx, path: str, params: dict, lang: str):
+    return await ctx.http.request(
+        "GET",
+        _NOMINATIM + path,
+        params=params,
+        timeout=12,
+        cache_ttl=7 * 86400,
+        min_interval=1.1,
+        headers={"Accept": "application/json", "Accept-Language": lang},
+    )
+
+
+async def _photon(ctx, path: str, params: dict):
+    return await ctx.http.request(
+        "GET",
+        _PHOTON + path,
+        params=params,
+        timeout=12,
+        cache_ttl=7 * 86400,
+        min_interval=0.2,
+        headers={"Accept": "application/json"},
+    )
+
+
+async def geocode(args: dict, ctx):
+    query = require(args, "query")
+    if not query:
+        return fail_result("geocode", "missing query")
+    lang = "he,en" if ctx.locale == "he" else "en,he"
+    resp = await _nominatim(ctx, "/search", {"q": query, "format": "json", "addressdetails": 1, "limit": 5}, lang)
+    rows = []
+    provider = "nominatim"
+    source = resp.url
+    if resp.ok:
+        try:
+            rows = parse_nominatim(resp.json())
+        except ValueError:
+            rows = []
+    if not rows:
+        photon = await _photon(ctx, "/api/", {"q": query, "limit": 5, "lang": "en"})
+        source = photon.url
+        provider = "photon"
+        if not photon.ok:
+            detail = resp.error or (f"HTTP {resp.status}" if resp.status >= 400 else "no places")
+            return fail_result("geocode", photon.error or f"HTTP {photon.status}" if photon.status >= 400 else detail, source_url=photon.url or resp.url)
+        try:
+            rows = parse_photon(photon.json())
+        except ValueError:
+            return fail_result("geocode", "Photon returned non-JSON", source_url=photon.url)
+    if not rows:
+        return ok_result(
+            "geocode",
+            f"גיאוקוד: {query}",
+            "0 places",
+            text=f"No places for {query}.",
+            source_url=source,
+            facts={"count": 0, "query": query, "geocoder": provider},
+            rows=[],
+        )
+    return _place_payload("geocode", f"גיאוקוד: {query}", rows, source, provider, query)
 
 
 async def reverse_geocode(args: dict, ctx):
@@ -80,21 +126,28 @@ async def reverse_geocode(args: dict, ctx):
     if lat is None or lon is None or not valid_lat_lon(lat, lon):
         return fail_result("reverse_geocode", "lat/lon out of range")
     lang = "he,en" if ctx.locale == "he" else "en,he"
-    resp = await ctx.http.request(
-        "GET",
-        _NOMINATIM + "/reverse",
-        params={"lat": lat, "lon": lon, "format": "json", "addressdetails": 1},
-        timeout=20,
-        cache_ttl=7 * 86400,
-        min_interval=1.1,
-        headers={"Accept": "application/json", "Accept-Language": lang},
-    )
-    if resp.error or resp.status >= 400:
-        return fail_result("reverse_geocode", resp.error or f"HTTP {resp.status}", source_url=resp.url)
-    try:
-        rows = parse_nominatim(resp.json())
-    except ValueError:
-        return fail_result("reverse_geocode", "Nominatim returned non-JSON", source_url=resp.url)
+    resp = await _nominatim(ctx, "/reverse", {"lat": lat, "lon": lon, "format": "json", "addressdetails": 1}, lang)
+    rows = []
+    provider = "nominatim"
+    if resp.ok:
+        try:
+            rows = parse_nominatim(resp.json())
+        except ValueError:
+            rows = []
+    if not rows:
+        photon = await _photon(ctx, "/reverse", {"lat": lat, "lon": lon, "lang": "en"})
+        provider = "photon"
+        if not photon.ok:
+            return fail_result(
+                "reverse_geocode",
+                photon.error or f"HTTP {photon.status}",
+                source_url=photon.url or resp.url,
+            )
+        try:
+            rows = parse_photon(photon.json())
+        except ValueError:
+            return fail_result("reverse_geocode", "Photon returned non-JSON", source_url=photon.url)
+        resp = photon
     if not rows:
         return ok_result(
             "reverse_geocode",
@@ -113,7 +166,7 @@ async def reverse_geocode(args: dict, ctx):
         row["display_name"],
         text=row["display_name"],
         source_url=resp.url,
-        facts={"lat": lat, "lon": lon, "type": row.get("type")},
+        facts={"lat": lat, "lon": lon, "type": row.get("type"), "geocoder": provider},
         rows=rows,
         entities=[
             {"type": "place", "value": row["display_name"]},
@@ -148,29 +201,33 @@ async def overpass_search(args: dict, ctx):
     rows = None
     last_error = "overpass failed"
     for host in _OVERPASS_HOSTS:
-        resp = await ctx.http.request(
-            "POST",
-            host,
-            data={"data": ql},
-            timeout=12,
-            cache_ttl=0,
-            min_interval=0.3,
-            max_bytes=4_000_000,
-            headers={"Accept": "application/json"},
-        )
-        if not resp.ok:
-            last_error = resp.error or f"HTTP {resp.status}"
-            continue
-        try:
-            parsed = parse_overpass(resp.json())
-        except ValueError:
-            last_error = "Overpass returned non-JSON"
-            continue
-        # An empty mirror answer is kept only until a later mirror returns features.
-        if rows is None or parsed:
-            rows = parsed
+        for attempt in range(2):
+            resp = await ctx.http.request(
+                "POST",
+                host,
+                data={"data": ql},
+                timeout=12,
+                cache_ttl=0,
+                min_interval=0.3,
+                max_bytes=4_000_000,
+                headers={"Accept": "application/json"},
+            )
+            if not resp.ok:
+                last_error = resp.error or f"HTTP {resp.status}"
+                if attempt == 0 and (resp.error or resp.status >= 500):
+                    continue
+                break
+            try:
+                parsed = parse_overpass(resp.json())
+            except ValueError:
+                last_error = "Overpass returned non-JSON"
+                break
+            if rows is None or parsed:
+                rows = parsed
             if parsed:
                 break
+        if rows:
+            break
     if rows is None:
         return fail_result("overpass_search", last_error, source_url=resp.url if resp else "")
     labeled = []

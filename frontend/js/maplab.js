@@ -82,9 +82,12 @@ export function createMap(container) {
         L.circleMarker(facts.sun_endpoint, { radius: 4, color: "#e2b15a" }).addTo(rays);
         bounds.push(facts.sun_endpoint);
       }
-      if (facts.shadow_endpoint) {
-        L.polyline([origin, facts.shadow_endpoint], { color: "#7f93e8", weight: 4, dashArray: "7 6" }).addTo(rays);
-        bounds.push(facts.shadow_endpoint);
+      const shadowEnd = facts.shadow_display_endpoint || facts.shadow_endpoint;
+      if (shadowEnd) {
+        const shadow = L.polyline([origin, shadowEnd], { color: "#7f93e8", weight: 4, dashArray: "7 6" });
+        shadow.bindTooltip(String(facts.shadow_label || ""), { permanent: true, direction: "center", className: "shadow-tip" });
+        shadow.addTo(rays);
+        bounds.push(shadowEnd);
       }
       map.fitBounds(bounds, { padding: [40, 40], maxZoom: 17 });
     },

@@ -159,14 +159,32 @@ def shadow_endpoints(
     if pos["sun_below_horizon"] or pos["shadow_length_ratio"] is None:
         pos["shadow_length_m"] = None
         pos["shadow_endpoint"] = None
+        pos["shadow_display_endpoint"] = None
+        pos["shadow_display_m"] = None
+        pos["shadow_scale"] = 1.0
         pos["shadow_capped"] = False
+        pos["shadow_label"] = "below horizon" if pos["sun_below_horizon"] else ""
         return pos
     length = height * pos["shadow_length_ratio"]
     capped = length > 2000
     drawn = min(length, 2000.0)
+    # Noon shadows can be a few metres. Stretch the drawn ray so it stays readable.
+    display = drawn
+    scale = 1.0
+    if 0 < drawn < 70:
+        display = 70.0
+        scale = display / drawn
     sh_lat, sh_lon = destination(lat, lon, pos["shadow_bearing_deg"], drawn)
+    vis_lat, vis_lon = destination(lat, lon, pos["shadow_bearing_deg"], display)
     pos["shadow_length_m"] = length
     pos["shadow_drawn_m"] = drawn
+    pos["shadow_display_m"] = display
+    pos["shadow_scale"] = scale
     pos["shadow_capped"] = capped
     pos["shadow_endpoint"] = [sh_lat, sh_lon]
+    pos["shadow_display_endpoint"] = [vis_lat, vis_lon]
+    if scale > 1.05:
+        pos["shadow_label"] = f"{length:.1f} m (×{scale:.0f})"
+    else:
+        pos["shadow_label"] = f"{length:.1f} m"
     return pos

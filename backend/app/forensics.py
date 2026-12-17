@@ -8,7 +8,7 @@ import subprocess
 from io import BytesIO
 from pathlib import Path
 
-from PIL import Image, ImageChops
+from PIL import Image, ImageChops, ImageFilter, ImageOps
 from PIL.ExifTags import GPSTAGS, IFD, TAGS
 
 from backend.app.sanitize import sanitize_text
@@ -95,6 +95,38 @@ def save_ela(path: Path, dest: Path) -> None:
     ela = error_level(path)
     dest.parent.mkdir(parents=True, exist_ok=True)
     ela.save(dest, format="PNG")
+
+
+def enhance_image(path: Path, mode: str) -> Image.Image:
+    """Luminance stretch or edge enhancement. The original file is not modified."""
+    with Image.open(path) as image:
+        rgb = image.convert("RGB")
+    if mode == "edge":
+        edges = rgb.convert("L").filter(ImageFilter.FIND_EDGES)
+        return ImageOps.autocontrast(edges).convert("RGB")
+    gray = ImageOps.grayscale(rgb)
+    return ImageOps.autocontrast(gray).convert("RGB")
+
+
+def save_enhance(path: Path, dest: Path, mode: str) -> None:
+    image = enhance_image(path, "edge" if mode == "edge" else "luma")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    image.save(dest, format="PNG")
+
+
+def embedded_strings(data: bytes, limit: int = 80) -> list[str]:
+    import re
+
+    found = []
+    seen = set()
+    for match in re.finditer(rb"[\x20-\x7e]{5,}", data or b""):
+        text = match.group(0).decode("ascii", "ignore").strip()
+        if text and text not in seen:
+            seen.add(text)
+            found.append(text)
+        if len(found) >= limit:
+            break
+    return found
 
 
 def _dct(vector: list[float]) -> list[float]:
