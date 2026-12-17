@@ -225,7 +225,13 @@ class DB:
         return self.get_run(rid)
 
     def set_run_status(self, run_id: str, status: str, error: str | None = None) -> None:
-        finished = utcnow() if status in {"completed", "failed"} else None
+        finished = utcnow() if status in {"completed", "failed", "stopped"} else None
+        if error is None:
+            self._exec(
+                "UPDATE runs SET status=?, finished_at=COALESCE(?, finished_at) WHERE id=?",
+                (status, finished, run_id),
+            )
+            return
         self._exec(
             "UPDATE runs SET status=?, error=?, finished_at=COALESCE(?, finished_at) WHERE id=?",
             (status, error, finished, run_id),
@@ -550,6 +556,7 @@ def _present_run(row: dict, events: list[dict]) -> dict:
         "created_at": row["created_at"],
         "finished_at": row.get("finished_at"),
         "steps_done": sum(1 for event in presented if event["kind"] == "tool_result"),
+        "stop_reason": next((event["reasoning"] for event in reversed(presented) if event["kind"] == "done"), ""),
         "events": presented,
     }
 

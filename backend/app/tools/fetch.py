@@ -6,9 +6,11 @@ import urllib.robotparser
 from urllib.parse import urljoin, urlparse
 
 from backend.app.config import ROBOTS_AGENT
+from backend.app.gates import detect_gate
 from backend.app.netutil import host_of, is_blocked_host, is_blocked_ip, is_ip, is_onion_host, is_public_ip
 from backend.app.parsers import clean_html, looks_binary
 from backend.app.sanitize import sanitize_text
+from backend.app.tools.archives import wayback_recover
 from backend.app.tools.util import pivot, same_site_links
 from backend.app.types import ToolSpec, fail_result, ok_result
 
@@ -85,6 +87,30 @@ async def page_fetch(args: dict, ctx):
         break
     if resp is None:
         return fail_result("page_fetch", "no response", source_url=url)
+    gate = detect_gate(resp.status, resp.text or "", resp.headers)
+    if gate:
+        recovered = await wayback_recover(ctx, resp.url or current)
+        if recovered.get("ok") and recovered.get("text"):
+            snapshot = recovered.get("snapshot") or ""
+            body = recovered["text"]
+            return ok_result(
+                "page_fetch",
+                (host_of(current) or current)[:240],
+                f"Recovered via Wayback after {gate}",
+                text=body,
+                source_url=snapshot or current,
+                facts={
+                    "gate": gate,
+                    "recovered_via": "wayback",
+                    "snapshot": snapshot,
+                    "original_url": current,
+                    "robots": robots_state,
+                },
+                entities=[{"type": "url", "value": current}] + ([{"type": "url", "value": snapshot}] if snapshot else []),
+                pivots=[pivot("url", current)],
+            )
+        detail = recovered.get("error") or "no archived snapshot"
+        return fail_result("page_fetch", f"{gate}. Wayback: {detail}", source_url=resp.url or current)
     if resp.status >= 400:
         return fail_result("page_fetch", f"HTTP {resp.status}", source_url=resp.url or current)
     ctype = (resp.headers.get("content-type") or "").lower()

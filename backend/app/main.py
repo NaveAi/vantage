@@ -11,12 +11,14 @@ from urllib.parse import urlparse
 
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from backend.app.agent import execute_run
 from backend.app.analyst import answer as analyst_answer
+from backend.app.brief import build_brief, render_html, render_markdown
+from backend.app.controls import RunControl, ensure_control
 from backend.app.config import (
     COLLECTOR_GROUPS,
     USER_AGENT,
@@ -27,12 +29,25 @@ from backend.app.config import (
     resolve_data_dir,
 )
 from backend.app.db import DB
+from backend.app.diagnostics import run_diagnostics
 from backend.app.evidence import build_graph, refresh_contradictions
 from backend.app.extract import extract_text
-from backend.app.forensics import error_level, hamming, phash_file, read_exif, read_pdf, read_text_file, run_ocr, save_ela
+from backend.app.forensics import (
+    embedded_strings,
+    error_level,
+    hamming,
+    phash_file,
+    read_exif,
+    read_pdf,
+    read_text_file,
+    run_ocr,
+    save_ela,
+    save_enhance,
+)
 from backend.app.http import HttpClient
 from backend.app.ingest import attach_entities, store_manual_file, store_manual_text, store_tool_result
 from backend.app.llm import LLMClient, apply_preset, public_presets
+from backend.app.present import clean_excerpt, decorate
 from backend.app.tools import INDEX, STORE_SKIP, catalog, run_tool
 from backend.app.tools.infra import default_resolver
 from backend.app.types import ToolContext
@@ -53,6 +68,7 @@ CSP = (
 class CollectIn(BaseModel):
     lead: str = Field(min_length=2, max_length=2000)
     budget: int = Field(default=8, ge=1, le=30)
+    time_limit_sec: int = Field(default=180, ge=15, le=900)
     groups: list[str] = Field(default_factory=lambda: list(COLLECTOR_GROUPS))
     wait: bool = False
 
@@ -116,6 +132,12 @@ class AnalystIn(BaseModel):
     evidence_ids: list[str] = Field(default_factory=list)
 
 
+class PromoteIn(BaseModel):
+    indication_id: str = Field(min_length=4, max_length=64)
+    statement: str = ""
+    status: str = "hypothesis"
+
+
 def create_app(data_dir: Path | None = None, http: HttpClient | None = None, resolver=None, llm=None) -> FastAPI:
     folder = resolve_data_dir(data_dir)
     db = DB(folder / "vantage.db")
@@ -126,6 +148,7 @@ def create_app(data_dir: Path | None = None, http: HttpClient | None = None, res
     app.state.resolver = resolver or default_resolver
     app.state.llm = llm
     app.state.tasks = set()
+    app.state.controls = {}
 
     @app.middleware("http")
     async def headers(request: Request, call_next):
@@ -200,12 +223,7 @@ def _routes(app: FastAPI) -> None:
     def workspace(case_id: str, request: Request):
         db: DB = request.app.state.db
         _case(request, case_id)
-        return {
-            "indications": db.list_indications(case_id),
-            "evidence": db.list_evidence(case_id),
-            "contradictions": db.list_contradictions(case_id),
-            "runs": db.list_runs(case_id),
-        }
+        return _workspace_payload(db, case_id)
 
     @app.get("/api/cases/{case_id}/graph")
     def graph(case_id: str, request: Request):
@@ -220,6 +238,7 @@ def _routes(app: FastAPI) -> None:
         if not groups:
             raise HTTPException(400, _msg(request, "בחרו לפחות קבוצת מקורות אחת.", "Select at least one source group."))
         run = db.create_run(case_id, body.lead.strip(), body.budget, groups)
+        request.app.state.controls[run["id"]] = RunControl(body.time_limit_sec)
         if body.wait:
             await execute_run(request.app.state, run["id"])
             return db.get_run(run["id"])
@@ -234,6 +253,45 @@ def _routes(app: FastAPI) -> None:
         if not run:
             raise HTTPException(404, "run not found")
         return run
+
+    @app.get("/api/runs/{run_id}/stream")
+    async def stream_run(run_id: str, request: Request):
+        db: DB = request.app.state.db
+        if not db.get_run(run_id):
+            raise HTTPException(404, "run not found")
+
+        async def events():
+            seen = 0
+            while True:
+                if await request.is_disconnected():
+                    break
+                current = db.get_run(run_id)
+                if not current:
+                    break
+                for event in current["events"][seen:]:
+                    yield "data: " + json.dumps(event, ensure_ascii=False) + "\n\n"
+                seen = len(current["events"])
+                if current["status"] in {"completed", "failed", "stopped"}:
+                    yield "data: " + json.dumps(
+                        {"kind": "status", "status": current["status"], "stop_reason": current.get("stop_reason") or ""},
+                        ensure_ascii=False,
+                    ) + "\n\n"
+                    break
+                await asyncio.sleep(0.35)
+
+        return StreamingResponse(events(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
+
+    @app.post("/api/runs/{run_id}/pause")
+    def pause_run(run_id: str, request: Request):
+        return _control_run(request, run_id, "pause")
+
+    @app.post("/api/runs/{run_id}/resume")
+    def resume_run(run_id: str, request: Request):
+        return _control_run(request, run_id, "resume")
+
+    @app.post("/api/runs/{run_id}/stop")
+    def stop_run(run_id: str, request: Request):
+        return _control_run(request, run_id, "stop")
 
     @app.post("/api/cases/{case_id}/indications/text")
     def add_text(case_id: str, body: TextIn, request: Request):
@@ -354,6 +412,28 @@ def _routes(app: FastAPI) -> None:
         meta["ela"] = rel
         request.app.state.db.update_meta(indication_id, meta)
         return FileResponse(dest, media_type="image/png")
+
+    @app.get("/api/indications/{indication_id}/enhance.png")
+    def indication_enhance(indication_id: str, request: Request, mode: str = "luma"):
+        row = _indication(request, indication_id)
+        path = _safe_media(request.app.state.data_dir, row.get("media_path") or "")
+        if path is None or not (row.get("media_mime") or "").startswith("image/"):
+            raise HTTPException(404, "not an image")
+        chosen = "edge" if mode == "edge" else "luma"
+        rel = f"media/{indication_id}-{chosen}.png"
+        dest = request.app.state.data_dir / rel
+        save_enhance(path, dest, chosen)
+        return FileResponse(dest, media_type="image/png")
+
+    @app.get("/api/indications/{indication_id}/strings")
+    def indication_strings(indication_id: str, request: Request):
+        row = _indication(request, indication_id)
+        path = _safe_media(request.app.state.data_dir, row.get("media_path") or "")
+        if path is None:
+            blob = (row.get("text") or "").encode("utf-8")
+        else:
+            blob = path.read_bytes()[:2_000_000]
+        return {"strings": embedded_strings(blob)}
 
     @app.post("/api/indications/{indication_id}/ocr")
     def indication_ocr(indication_id: str, request: Request):
@@ -485,6 +565,39 @@ def _routes(app: FastAPI) -> None:
         contradictions = refresh_contradictions(db, case_id, locale)
         return {"evidence": created, "contradictions": contradictions}
 
+    @app.post("/api/cases/{case_id}/evidence/promote")
+    def promote_indication(case_id: str, body: PromoteIn, request: Request):
+        db: DB = request.app.state.db
+        _case(request, case_id)
+        if body.status == "manual":
+            raise HTTPException(403, "manual verification can only be set by the analyst")
+        row = db.get_indication(body.indication_id)
+        if not row or row["case_id"] != case_id:
+            raise HTTPException(400, "indication is not in this case")
+        statement = (body.statement or "").strip() or clean_excerpt(row) or (row.get("title") or "")
+        statement = " ".join(statement.split())
+        if len(statement) < 2:
+            statement = row.get("title") or "indication"
+        status = body.status if body.status in {"hypothesis", "supported", "contradicted"} else "hypothesis"
+        try:
+            created = db.create_evidence(
+                case_id,
+                statement[:4000],
+                status,
+                0.45,
+                "",
+                [body.indication_id],
+                {},
+                actor="human",
+            )
+        except PermissionError as exc:
+            raise HTTPException(403, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        locale = db.get_settings().get("locale") or "he"
+        contradictions = refresh_contradictions(db, case_id, locale)
+        return {"evidence": created, "contradictions": contradictions}
+
     @app.patch("/api/evidence/{evidence_id}")
     def patch_evidence(evidence_id: str, body: EvidencePatch, request: Request):
         db: DB = request.app.state.db
@@ -531,6 +644,25 @@ def _routes(app: FastAPI) -> None:
             )
         except Exception as exc:  # noqa: BLE001
             raise HTTPException(502, str(exc)) from exc
+
+    @app.get("/api/cases/{case_id}/brief")
+    def case_brief(case_id: str, request: Request, format: str = "html"):
+        db: DB = request.app.state.db
+        case = _case(request, case_id)
+        locale = db.get_settings().get("locale") or "he"
+        payload = build_brief(case, _workspace_payload(db, case_id), build_graph(db, case_id), locale)
+        if format == "md":
+            body = render_markdown(payload)
+            return Response(body, media_type="text/markdown; charset=utf-8")
+        body = render_html(payload)
+        return Response(body, media_type="text/html; charset=utf-8")
+
+    @app.post("/api/diagnostics")
+    async def diagnostics(request: Request):
+        db: DB = request.app.state.db
+        settings = dict(db.get_settings())
+        settings["effective_tor_proxy"] = effective_tor_proxy(settings)
+        return await run_diagnostics(request.app.state.http, settings)
 
     @app.get("/api/settings")
     def get_settings(request: Request):
@@ -583,6 +715,47 @@ def _routes(app: FastAPI) -> None:
             settings["llm_preset"] = "ollama"
         models = await LLMClient(settings).list_models()
         return {"models": models}
+
+
+def _workspace_payload(db: DB, case_id: str) -> dict:
+    indications = db.list_indications(case_id)
+    evidence = db.list_evidence(case_id)
+    contradictions = db.list_contradictions(case_id)
+    entities = db.list_entities(case_id)
+    links = db.list_entity_links(case_id)
+    decorate(indications, entities, links, evidence)
+    return {
+        "indications": indications,
+        "evidence": evidence,
+        "contradictions": contradictions,
+        "runs": db.list_runs(case_id),
+        "counts": {
+            "indications": len(indications),
+            "entities": len(entities),
+            "evidence": len(evidence),
+            "contradictions": len(contradictions),
+        },
+    }
+
+
+def _control_run(request: Request, run_id: str, action: str) -> dict:
+    db: DB = request.app.state.db
+    run = db.get_run(run_id)
+    if not run:
+        raise HTTPException(404, "run not found")
+    if run["status"] not in {"queued", "running", "paused"}:
+        return {"ok": False, "status": run["status"]}
+    control = ensure_control(request.app.state, run_id)
+    if action == "pause":
+        control.request_pause()
+        db.set_run_status(run_id, "paused")
+        return {"ok": True, "status": "paused"}
+    if action == "resume":
+        control.request_resume()
+        db.set_run_status(run_id, "running")
+        return {"ok": True, "status": "running"}
+    control.request_stop()
+    return {"ok": True, "status": "stopping"}
 
 
 def _context(request: Request) -> ToolContext:

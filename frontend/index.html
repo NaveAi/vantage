@@ -32,6 +32,23 @@
   <div id="llm-banner" class="banner hidden" data-i18n="banner"></div>
 
   <section id="ws-collection" class="workspace">
+    <header class="case-header">
+      <div>
+        <div class="kicker" data-i18n="caseKicker">תיק פעיל</div>
+        <h2 id="case-heading">—</h2>
+      </div>
+      <div class="counters" id="case-counters">
+        <div><strong id="count-indications">0</strong><span data-i18n="countIndications">אינדיקציות</span></div>
+        <div><strong id="count-entities">0</strong><span data-i18n="countEntities">ישויות</span></div>
+        <div><strong id="count-evidence">0</strong><span data-i18n="countEvidence">ראיות</span></div>
+        <div><strong id="count-contradictions">0</strong><span data-i18n="countContradictions">סתירות</span></div>
+      </div>
+      <div class="run-controls">
+        <button id="run-pause" class="tiny" data-i18n="pause">השהה</button>
+        <button id="run-resume" class="tiny" data-i18n="resume">המשך</button>
+        <button id="run-stop" class="tiny" data-i18n="stop">עצור</button>
+      </div>
+    </header>
     <div class="collection-grid">
       <article class="panel composer">
         <div class="panel-head">
@@ -43,8 +60,12 @@
         <div class="panel-body">
           <label for="lead" data-i18n="leadLabel">אדם, ארגון, דומיין, אירוע, מקום, כינוי או שאלה</label>
           <textarea id="lead" data-i18n-placeholder="leadPh" placeholder="לדוגמה: iana.org או הספרייה הלאומית"></textarea>
-          <label for="budget" data-i18n="budget">תקציב צעדים</label>
-          <input id="budget" class="text-input" type="number" min="1" max="30" value="8" />
+          <div class="limit-row">
+            <label for="budget" data-i18n="budget">עומק (צעדים)</label>
+            <input id="budget" class="text-input ltr-field" type="number" min="1" max="30" value="8" />
+            <label for="time-limit" data-i18n="timeLimit">מגבלת זמן (דקות)</label>
+            <input id="time-limit" class="text-input ltr-field" type="number" min="1" max="15" value="3" />
+          </div>
           <div class="kicker" style="margin-top:12px" data-i18n="sources">מקורות פעילים</div>
           <div id="source-groups" class="groups"></div>
           <p class="muted" style="margin-top:8px" data-i18n="darkNote"></p>
@@ -129,6 +150,7 @@
           <button data-lab="media" data-i18n="mediaTab">מדיה ומסמכים</button>
           <button data-lab="tech" data-i18n="techTab">טכני</button>
           <button data-lab="evidence" data-i18n="evidenceTab">ראיות וגרף</button>
+          <button id="export-brief" class="tiny export-btn" data-i18n="exportBrief">ייצוא דוח חקירה</button>
         </div>
 
         <div id="lab-map" class="lab active">
@@ -142,6 +164,14 @@
             </div>
           </div>
           <div id="map"></div>
+          <div class="solar-slider">
+            <div class="row">
+              <span data-i18n="solarLive">שעת היום</span>
+              <strong id="solar-clock">11:00</strong>
+              <span id="solar-meter" class="muted"></span>
+            </div>
+            <input id="solar-scrub" type="range" min="0" max="1439" value="660" />
+          </div>
           <div class="legend">
             <span><i class="swatch sun"></i><span data-i18n="solar">שמש וצל</span></span>
             <span><i class="swatch shadow"></i>shadow</span>
@@ -158,7 +188,13 @@
                 <input id="pin-lon" class="text-input" placeholder="lon" />
               </div>
               <label data-i18n="overpass">רמז חזותי ב־OSM</label>
+              <div id="overpass-presets" class="chips"></div>
               <input id="overpass-query" class="text-input" style="width:100%" data-i18n-placeholder="overpassPh" />
+              <div class="row">
+                <input id="osm-key" class="text-input ltr-field" placeholder="amenity" />
+                <input id="osm-value" class="text-input ltr-field" placeholder="library" />
+                <button id="osm-add" class="tiny" type="button" data-i18n="addTag">הוסף תגית</button>
+              </div>
               <div class="row">
                 <input id="overpass-radius" class="text-input" type="number" value="800" />
                 <button id="overpass-run" class="tiny" data-i18n="runOverpass">חפש על המפה</button>
@@ -217,10 +253,15 @@
             </div>
             <div class="row" style="margin-top:8px">
               <button id="ocr-run" class="tiny" data-i18n="ocr">OCR</button>
+              <button id="luma-run" class="tiny" data-i18n="luma">מפל בהירות</button>
+              <button id="edge-run" class="tiny" data-i18n="edges">חידוד קצוות</button>
               <button id="dup-run" class="tiny" data-i18n="duplicates">כפילויות pHash</button>
               <button id="gps-map" class="tiny" data-i18n="showMap">הצג במפה</button>
             </div>
+            <div class="frame" id="enhance-frame"><img id="forensics-extra" alt="" /></div>
             <table id="exif-table"></table>
+            <div class="kicker" data-i18n="strings">מחרוזות מוטמעות</div>
+            <pre id="strings-text" class="detail"></pre>
             <p id="ocr-text" class="detail"></p>
             <p id="dup-text" class="readout"></p>
           </div>
@@ -260,8 +301,15 @@
           <div id="evidence-list" class="list" style="margin-top:10px"></div>
           <h3 data-i18n="contradictions">סתירות</h3>
           <div id="contradiction-list" class="list"></div>
-          <h3 data-i18n="graph">גרף ישויות</h3>
-          <div id="graph"></div>
+          <div class="row">
+            <h3 data-i18n="graph">גרף ישויות</h3>
+            <button id="show-graph" class="tiny active" data-i18n="graph">גרף</button>
+            <button id="show-timeline" class="tiny" data-i18n="timeline">ציר זמן</button>
+          </div>
+          <div class="graph-layout">
+            <div id="graph"></div>
+            <aside id="graph-inspector" class="subpanel"><p class="empty" data-i18n="graphHint">לחצו על צומת כדי לראות את האינדיקציות והראיות המקושרות.</p></aside>
+          </div>
           <h3 data-i18n="timeline">ציר זמן</h3>
           <div id="timeline" class="timeline"></div>
         </div>
@@ -295,21 +343,28 @@
     <div class="modal-body">
       <p class="muted" data-i18n="settingsLead"></p>
       <div id="preset-list" class="presets"></div>
+      <p class="help-links">
+        <a href="https://console.groq.com/keys">Groq Console</a>
+        <a href="https://aistudio.google.com/apikey">Google AI Studio</a>
+        <a href="https://openrouter.ai/keys">OpenRouter</a>
+      </p>
       <div class="form-grid">
-        <label><span data-i18n="apiKey">מפתח API</span><input id="set-key" class="text-input" type="password" autocomplete="off" /></label>
-        <label><span data-i18n="model">מודל</span><input id="set-model" class="text-input" /></label>
-        <label><span data-i18n="base">כתובת בסיס</span><input id="set-base" class="text-input" /></label>
-        <label><span data-i18n="torProxy">פרוקסי Tor SOCKS</span><input id="set-tor" class="text-input" placeholder="socks5h://127.0.0.1:9050" /></label>
-        <label><span data-i18n="searx">SearXNG</span><input id="set-searx" class="text-input" /></label>
-        <label><span data-i18n="abuse">abuse.ch</span><input id="set-abuse" class="text-input" type="password" autocomplete="off" /></label>
-        <label><span data-i18n="sanctions">OpenSanctions</span><input id="set-sanctions" class="text-input" type="password" autocomplete="off" /></label>
+        <label class="field"><span data-i18n="apiKey">מפתח API</span><input id="set-key" class="text-input ltr-field" type="password" autocomplete="off" /></label>
+        <label class="field"><span data-i18n="model">מודל</span><input id="set-model" class="text-input ltr-field" /></label>
+        <label class="field"><span data-i18n="base">כתובת בסיס</span><input id="set-base" class="text-input ltr-field" /></label>
+        <label class="field"><span data-i18n="torProxy">פרוקסי Tor SOCKS</span><input id="set-tor" class="text-input ltr-field" placeholder="socks5h://127.0.0.1:9050" /></label>
+        <label class="field"><span data-i18n="searx">SearXNG</span><input id="set-searx" class="text-input ltr-field" placeholder="http://127.0.0.1:8888" /></label>
+        <label class="field"><span data-i18n="abuse">abuse.ch</span><input id="set-abuse" class="text-input ltr-field" type="password" autocomplete="off" /></label>
+        <label class="field"><span data-i18n="sanctions">OpenSanctions</span><input id="set-sanctions" class="text-input ltr-field" type="password" autocomplete="off" /></label>
       </div>
-      <div class="row" style="margin-top:12px">
+      <div class="row" style="margin-top:16px">
         <button id="test-llm" class="ghost" data-i18n="test">בדיקת חיבור</button>
+        <button id="run-diagnostics" class="ghost" data-i18n="diagnostics">בדיקת מערכת</button>
         <button id="ollama-models" class="ghost" data-i18n="models">אתר מודלים מקומיים</button>
         <button id="save-settings" class="primary" data-i18n="save">שמור</button>
       </div>
       <p id="settings-status" class="readout"></p>
+      <div id="diagnostics" class="diagnostics"></div>
     </div>
   </dialog>
   <div id="toast" class="toast hidden"></div>

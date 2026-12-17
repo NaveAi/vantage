@@ -21,6 +21,9 @@ const state = {
   measure: [],
   map: null,
   runId: null,
+  run: null,
+  counts: {},
+  stream: null,
   preset: "",
   suggested: null,
   pin: null,
@@ -134,16 +137,35 @@ async function loadWorkspace() {
   state.indications = data.indications || [];
   state.evidence = data.evidence || [];
   state.contradictions = data.contradictions || [];
+  state.counts = data.counts || {};
+  renderCounters();
   renderInbox();
   renderSelection();
   renderEvidence();
   fillMediaSelects();
+  renderPresetsOverpass();
   if (state.lab === "evidence") await refreshGraph();
   const latest = (data.runs || [])[0];
-  if (latest && !state.runId) {
+  if (state.runId) {
+    renderActivity(state.run || (await api(`/api/runs/${state.runId}`)));
+  } else if (latest) {
     state.runId = latest.id;
-    renderActivity(await api(`/api/runs/${latest.id}`));
+    state.run = await api(`/api/runs/${latest.id}`);
+    renderActivity(state.run);
+  } else {
+    state.run = null;
+    renderActivity(null);
   }
+}
+
+function renderCounters() {
+  const counts = state.counts || {};
+  $("count-indications").textContent = counts.indications || 0;
+  $("count-entities").textContent = counts.entities || 0;
+  $("count-evidence").textContent = counts.evidence || 0;
+  $("count-contradictions").textContent = counts.contradictions || 0;
+  const current = state.cases.find((item) => item.id === state.caseId);
+  $("case-heading").textContent = current ? current.title : "—";
 }
 
 function renderInbox() {
@@ -155,10 +177,22 @@ function renderInbox() {
   });
   host.replaceChildren();
   if (!rows.length) {
-    host.innerHTML = `<p class="empty">${t("emptyInbox")}</p>`;
+    host.appendChild(emptyGuide());
     return;
   }
   for (const row of rows) host.appendChild(indicationCard(row, true));
+}
+
+function emptyGuide() {
+  const box = document.createElement("div");
+  box.className = "guide";
+  const title = document.createElement("strong");
+  title.textContent = t("emptyGuideTitle");
+  const text = document.createElement("p");
+  text.className = "muted";
+  text.textContent = t("emptyGuide");
+  box.append(title, text);
+  return box;
 }
 
 function renderSelection() {
@@ -175,6 +209,7 @@ function indicationCard(row, withActions) {
   const card = document.createElement("article");
   card.className = "card";
   card.dataset.id = row.id;
+  const info = row.card || {};
   const top = document.createElement("div");
   top.className = "card-top";
   const check = document.createElement("input");
@@ -188,45 +223,83 @@ function indicationCard(row, withActions) {
   });
   const body = document.createElement("div");
   body.className = "grow";
+  const badges = document.createElement("div");
+  const layer = document.createElement("span");
+  layer.className = `badge ${info.layer || "manual"}`;
+  layer.textContent = state.locale === "he" ? info.layer_he || row.kind : info.layer_en || row.kind;
+  const cred = info.credibility || {};
+  const credBadge = document.createElement("span");
+  credBadge.className = `badge ${cred.label || "medium"}`;
+  const pct = Math.round((cred.score || 0) * 100);
+  credBadge.textContent = `${t("credibility")} ${pct || "—"}`;
+  badges.append(layer, credBadge);
   const title = document.createElement("h3");
   title.textContent = row.title || row.kind;
   const meta = document.createElement("div");
   meta.className = "meta";
-  meta.textContent = `${row.kind} · ${row.collected_at || ""}`;
-  const hash = document.createElement("div");
-  hash.className = "hash";
-  hash.textContent = row.sha256 || "";
-  const source = document.createElement("div");
-  source.className = "hash";
-  source.textContent = row.source_url || "";
-  const preview = document.createElement("p");
-  preview.className = "muted";
-  preview.textContent = row.preview || "";
-  body.append(title, meta, hash, source, preview);
+  const when = String(row.collected_at || "").replace("T", " ").slice(0, 16);
+  meta.textContent = `${when} · ${t("relevance")} ${info.relevance || "—"}`;
+  const excerpt = document.createElement("p");
+  excerpt.textContent = info.excerpt || "";
+  const chips = document.createElement("div");
+  chips.className = "chips";
+  for (const entity of row.entities || []) {
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.className = "entity-chip";
+    chip.textContent = `${entity.type}: ${entity.value}`;
+    chip.addEventListener("click", (event) => {
+      event.stopPropagation();
+      $("inbox-filter").value = entity.value;
+      $("lead").value = entity.value;
+      renderInbox();
+    });
+    chips.appendChild(chip);
+  }
+  body.append(badges, title, meta, excerpt, chips);
   top.append(check, body);
   card.appendChild(top);
   if (withActions) {
     const actions = document.createElement("div");
     actions.className = "row";
     actions.append(
-      button(t("investigate"), () => investigate(row.id)),
       button(t("openLab"), () => openInLab(row)),
-      button(t("remove"), () => removeIndication(row.id)),
+      button(t("pivot"), () => investigate(row.id)),
+      button(t("distill"), () => distill(row)),
     );
     card.appendChild(actions);
   }
-  card.addEventListener("click", async (event) => {
-    if (event.target.closest("button, input")) return;
+  const drawer = document.createElement("details");
+  drawer.className = "tech-drawer";
+  const summary = document.createElement("summary");
+  summary.textContent = t("technical");
+  const raw = document.createElement("pre");
+  raw.className = "detail hash";
+  raw.textContent = `${row.sha256 || ""}\n${row.source_url || ""}`;
+  drawer.append(summary, raw);
+  drawer.addEventListener("toggle", async () => {
+    if (!drawer.open || drawer.dataset.loaded) return;
     const full = await api(`/api/indications/${row.id}`);
-    let detail = card.querySelector(".detail");
-    if (!detail) {
-      detail = document.createElement("pre");
-      detail.className = "detail";
-      card.appendChild(detail);
-    }
-    detail.textContent = full.text || "";
+    raw.textContent = `${full.sha256 || ""}\n${full.source_url || ""}\n\n${full.text || ""}`;
+    drawer.dataset.loaded = "1";
   });
+  card.appendChild(drawer);
   return card;
+}
+
+async function distill(row) {
+  try {
+    await api(`/api/cases/${state.caseId}/evidence/promote`, {
+      method: "POST",
+      body: { indication_id: row.id, status: "hypothesis" },
+    });
+    toast(t("saved"));
+    await loadWorkspace();
+    showWorkspace("processing");
+    showLab("evidence");
+  } catch (error) {
+    toast(error.message);
+  }
 }
 
 function button(label, onClick) {
@@ -246,11 +319,12 @@ async function removeIndication(id) {
 async function investigate(id) {
   const run = await api(`/api/indications/${id}/investigate`, {
     method: "POST",
-    body: { lead: "follow-up", budget: Number($("budget").value) || 8, groups: selectedGroups(), wait: false },
+    body: { lead: "follow-up", budget: Number($("budget").value) || 8, time_limit_sec: (Number($("time-limit").value) || 3) * 60, groups: selectedGroups(), wait: false },
   });
   showWorkspace("collection");
   state.runId = run.id;
-  pollRun(run.id);
+  state.run = run;
+  watchRun(run.id);
 }
 
 function openInLab(row) {
@@ -264,38 +338,119 @@ function openInLab(row) {
   renderSelection();
 }
 
+function argValue(args) {
+  if (!args) return "";
+  return args.query || args.url || args.name || args.domain || args.ip || args.channel || args.indicator || "";
+}
+
 function renderActivity(run) {
+  state.run = run || null;
   const host = $("activity-list");
-  $("run-status").textContent = run ? `${run.status} · ${run.steps_done}/${run.budget}` : "";
+  const reason = run && run.stop_reason ? ` · ${run.stop_reason}` : "";
+  $("run-status").textContent = run ? `${run.status} · ${run.steps_done}/${run.budget}${reason}` : "";
+  const active = run && (run.status === "running" || run.status === "paused" || run.status === "queued");
+  $("run-pause").disabled = !active || run.status === "paused";
+  $("run-resume").disabled = !run || run.status !== "paused";
+  $("run-stop").disabled = !active;
   host.replaceChildren();
   const events = (run && run.events) || [];
   if (!events.length) {
-    host.innerHTML = `<p class="empty">${t("emptyActivity")}</p>`;
+    host.appendChild(emptyGuide());
     return;
   }
   for (const event of events) {
     const node = document.createElement("article");
     const ok = event.ok !== false && event.kind !== "error";
-    node.className = `event ${ok ? "ok" : "bad"}`;
-    const meta = document.createElement("div");
-    meta.className = "meta";
-    meta.textContent = `#${event.seq} ${event.kind}${event.tool ? " · " + event.tool : ""}`;
+    node.className = `feed-item ${ok ? "ok" : "bad"}`;
+    const kind = document.createElement("div");
+    kind.className = "kind";
+    kind.textContent = eventHeadline(event);
     const reasoning = document.createElement("p");
-    reasoning.textContent = event.reasoning || event.summary || "";
-    const preview = document.createElement("p");
-    preview.className = "muted";
-    preview.textContent = event.preview || event.error || "";
-    node.append(meta, reasoning, preview);
+    if (event.kind === "tool_result") reasoning.textContent = tidyText(event.preview || "");
+    else if (event.kind === "pivot") reasoning.textContent = tidyText(event.reasoning || "");
+    else if (event.kind !== "tool_call" && event.kind !== "done" && event.kind !== "synthesis") reasoning.textContent = tidyText(event.reasoning || "");
+    node.append(kind, reasoning);
     host.appendChild(node);
   }
   host.scrollTop = host.scrollHeight;
 }
 
+function tidyText(text) {
+  const hosts = [];
+  const raw = String(text || "");
+  for (const match of raw.matchAll(/https?:\/\/([^/\s,]+)/g)) {
+    const host = match[1].replace(/^www\./, "");
+    if (host && !hosts.includes(host)) hosts.push(host);
+  }
+  if (hosts.length >= 2) return hosts.slice(0, 4).join(" · ");
+  return raw.replace(/https?:\/\/\S+/g, (url) => {
+    try {
+      return new URL(url).hostname.replace(/^www\./, "");
+    } catch {
+      return "";
+    }
+  }).replace(/\s+/g, " ").trim().slice(0, 180);
+}
+
+function eventHeadline(event) {
+  const arg = argValue(event.args);
+  if (event.kind === "tool_call") return `${t("searched")} · ${event.tool || ""}${arg ? " · " + arg : ""}`;
+  if (event.kind === "tool_result") return event.ok === false ? t("failedStep") : t("found");
+  if (event.kind === "pivot") return t("newLeads");
+  if (event.kind === "done") return `${t("stoppedBecause")}: ${event.reasoning || ""}`;
+  if (event.kind === "synthesis") return event.reasoning || "";
+  if (event.kind === "paused") return event.reasoning || t("pause");
+  if (event.kind === "resumed") return event.reasoning || t("resume");
+  return event.reasoning || event.kind || "";
+}
+
+function watchRun(id) {
+  if (state.stream) {
+    state.stream.close();
+    state.stream = null;
+  }
+  if (!window.EventSource) {
+    pollRun(id);
+    return;
+  }
+  const source = new EventSource(`/api/runs/${id}/stream`);
+  state.stream = source;
+  source.onmessage = (message) => {
+    let payload = {};
+    try {
+      payload = JSON.parse(message.data);
+    } catch {
+      return;
+    }
+    if (payload.kind === "status") {
+      source.close();
+      state.stream = null;
+      loadWorkspace().catch((error) => toast(error.message));
+      return;
+    }
+    const run = state.run || { id, status: "running", budget: Number($("budget").value) || 8, steps_done: 0, events: [] };
+    run.events = run.events || [];
+    if (!run.events.some((item) => item.id === payload.id)) run.events.push(payload);
+    if (run.status === "queued") run.status = "running";
+    if (payload.kind === "tool_result") run.steps_done = run.events.filter((item) => item.kind === "tool_result").length;
+    if (payload.kind === "done") {
+      run.stop_reason = payload.reasoning || "";
+      run.status = "completed";
+    }
+    renderActivity(run);
+  };
+  source.onerror = () => {
+    source.close();
+    state.stream = null;
+    pollRun(id);
+  };
+}
+
 async function pollRun(id) {
   const run = await api(`/api/runs/${id}`);
   renderActivity(run);
-  if (run.status === "queued" || run.status === "running") {
-    setTimeout(() => pollRun(id).catch((error) => toast(error.message)), 750);
+  if (run.status === "queued" || run.status === "running" || run.status === "paused") {
+    setTimeout(() => pollRun(id).catch((error) => toast(error.message)), 900);
     return;
   }
   await loadWorkspace();
@@ -313,11 +468,12 @@ async function startCollect() {
   try {
     const run = await api(`/api/cases/${state.caseId}/collect`, {
       method: "POST",
-      body: { lead, budget: Number($("budget").value) || 8, groups, wait: false },
+      body: { lead, budget: Number($("budget").value) || 8, time_limit_sec: (Number($("time-limit").value) || 3) * 60, groups, wait: false },
     });
     state.runId = run.id;
+    state.run = run;
     renderActivity(run);
-    pollRun(run.id);
+    watchRun(run.id);
   } catch (error) {
     toast(error.message);
   } finally {
@@ -360,8 +516,22 @@ function ensureMap() {
 function plotStoredGeo() {
   if (!state.map) return;
   const over = state.indications.find((row) => row.kind === "overpass_search" && ((row.meta || {}).rows || []).some((item) => item.lat));
+  const geo = state.indications.find((row) => row.kind === "geocode" && ((row.meta || {}).rows || [])[0] && (row.meta || {}).rows[0].lat);
   const solar = state.indications.find((row) => row.kind === "solar_position" && (row.meta || {}).facts && (row.meta || {}).facts.sun_endpoint);
   const points = [];
+  if (geo && !over) {
+    const row = geo.meta.rows[0];
+    const lat = Number(row.lat);
+    const lon = Number(row.lon);
+    if (Number.isFinite(lat) && Number.isFinite(lon)) {
+      state.map.clearPins();
+      state.map.addPin(lat, lon, row.display_name || geo.title);
+      points.push([lat, lon]);
+      $("pin-lat").value = lat.toFixed(6);
+      $("pin-lon").value = lon.toFixed(6);
+      state.pin = [lat, lon];
+    }
+  }
   if (over) {
     state.map.clearPins();
     for (const row of over.meta.rows) {
@@ -383,8 +553,9 @@ function plotStoredGeo() {
     state.map.drawSolar(facts);
     $("solar-readout").textContent = [
       solar.title,
-      `azimuth ${facts.azimuth_deg}`,
-      `elevation ${facts.elevation_deg}`,
+      `azimuth ${Number(facts.azimuth_deg).toFixed(1)}°`,
+      `elevation ${Number(facts.elevation_deg).toFixed(1)}°`,
+      facts.shadow_label || "",
       facts.model || "",
     ].join("\n");
     for (const point of [facts.origin, facts.sun_endpoint, facts.shadow_endpoint]) {
@@ -508,10 +679,9 @@ async function doSolar() {
   state.map.drawSolar(facts);
   $("solar-readout").textContent = [
     result.summary,
-    `azimuth ${facts.azimuth_deg}`,
-    `elevation ${facts.elevation_deg}`,
-    `shadow ${facts.shadow_bearing_deg}`,
-    `ratio ${facts.shadow_length_ratio}`,
+    `azimuth ${Number(facts.azimuth_deg).toFixed(1)}°`,
+    `elevation ${Number(facts.elevation_deg).toFixed(1)}°`,
+    facts.shadow_label || "",
     facts.model || "",
   ].join("\n");
 }
@@ -586,6 +756,8 @@ async function loadForensics(id) {
     table.appendChild(tr);
   }
   table.dataset.gps = exif.coordinate ? JSON.stringify({ lat: exif.coordinate[0], lon: exif.coordinate[1] }) : "";
+  const strings = await api(`/api/indications/${id}/strings`).catch(() => ({ strings: [] }));
+  $("strings-text").textContent = (strings.strings || []).slice(0, 40).join("\n");
 }
 
 function applyFilters() {
@@ -761,8 +933,103 @@ async function saveEvidence() {
 
 async function refreshGraph() {
   const graph = await api(`/api/cases/${state.caseId}/graph`);
-  renderGraph($("graph"), graph);
+  state.graph = graph;
+  renderGraph($("graph"), graph, { onSelect: inspectNode });
   renderTimeline($("timeline"), graph.timeline || []);
+}
+
+function inspectNode(node) {
+  const host = $("graph-inspector");
+  host.replaceChildren();
+  const title = document.createElement("strong");
+  title.textContent = node.label || "";
+  const kind = document.createElement("div");
+  kind.className = "muted";
+  kind.textContent = node.type || "";
+  host.append(title, kind);
+  const ids = new Set(node.indication_ids || []);
+  const evidenceIds = new Set(node.evidence_ids || []);
+  for (const row of state.indications.filter((item) => ids.has(item.id))) {
+    const card = document.createElement("p");
+    card.textContent = row.title || row.kind;
+    host.appendChild(card);
+  }
+  for (const item of state.evidence.filter((item) => evidenceIds.has(item.id))) {
+    const card = document.createElement("p");
+    card.textContent = item.statement;
+    host.appendChild(card);
+  }
+  if (host.childElementCount <= 2) {
+    const empty = document.createElement("p");
+    empty.className = "empty";
+    empty.textContent = t("graphHint");
+    host.appendChild(empty);
+  }
+}
+
+let solarTimer = 0;
+function onSolarScrub() {
+  const minutes = Number($("solar-scrub").value) || 0;
+  const hh = String(Math.floor(minutes / 60)).padStart(2, "0");
+  const mm = String(minutes % 60).padStart(2, "0");
+  $("solar-clock").textContent = `${hh}:${mm}`;
+  $("solar-time").value = `${hh}:${mm}`;
+  clearTimeout(solarTimer);
+  solarTimer = setTimeout(() => previewSolar().catch(() => {}), 90);
+}
+
+async function previewSolar() {
+  const here = pin();
+  if (!here || !state.map) return;
+  const result = await api(`/api/cases/${state.caseId}/tools/solar_position`, {
+    method: "POST",
+    body: {
+      store: false,
+      args: {
+        lat: here.lat,
+        lon: here.lon,
+        date: $("solar-date").value,
+        time: $("solar-time").value,
+        timezone: $("solar-tz").value.trim() || "UTC",
+        height_m: Number($("solar-height").value) || 10,
+      },
+    },
+  });
+  if (!result.ok) return;
+  state.map.drawSolar(result.facts || {});
+  $("solar-meter").textContent = (result.facts && result.facts.shadow_label) || "";
+}
+
+function renderPresetsOverpass() {
+  const host = $("overpass-presets");
+  if (!host) return;
+  const presets = state.locale === "he"
+    ? ["מסגד/כנסייה ליד גשר", "בית ספר ליד פארק", "בניין ממשלתי ליד כיכר"]
+    : ["mosque near bridge", "school near park", "government near square"];
+  host.replaceChildren();
+  for (const query of presets) {
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.className = "tiny";
+    chip.textContent = query;
+    chip.addEventListener("click", () => {
+      $("overpass-query").value = query;
+    });
+    host.appendChild(chip);
+  }
+}
+
+async function runDiagnostics() {
+  $("settings-status").textContent = state.locale === "he" ? "בודק…" : "Checking…";
+  const report = await api("/api/diagnostics", { method: "POST", body: {} });
+  const host = $("diagnostics");
+  host.replaceChildren();
+  for (const check of report.checks || []) {
+    const row = document.createElement("div");
+    row.className = `diag ${check.ok ? "ok" : "bad"}`;
+    row.textContent = `${check.id}: ${check.skipped ? "skipped" : check.ok ? "ok" : "fail"} — ${check.detail || ""}`;
+    host.appendChild(row);
+  }
 }
 
 async function askAnalyst() {
@@ -872,6 +1139,26 @@ function bind() {
     if (data.models && data.models[0] && !$("set-model").value) $("set-model").value = data.models[0];
   });
   $("start-collect").addEventListener("click", () => startCollect());
+  $("run-pause").addEventListener("click", () => controlRun("pause"));
+  $("run-resume").addEventListener("click", () => controlRun("resume"));
+  $("run-stop").addEventListener("click", () => controlRun("stop"));
+  $("solar-scrub").addEventListener("input", onSolarScrub);
+  $("export-brief").addEventListener("click", () => {
+    window.open(`/api/cases/${state.caseId}/brief?format=html`, "_blank", "noopener");
+  });
+  $("run-diagnostics").addEventListener("click", () => runDiagnostics().catch((error) => toast(error.message)));
+  $("osm-add").addEventListener("click", () => {
+    const key = $("osm-key").value.trim();
+    const value = $("osm-value").value.trim();
+    if (!key || !value) return;
+    const current = $("overpass-query").value.trim();
+    $("overpass-query").value = current ? `${current} ${key}=${value}` : `${key}=${value}`;
+  });
+  $("luma-run").addEventListener("click", () => showEnhance("luma"));
+  $("edge-run").addEventListener("click", () => showEnhance("edge"));
+  $("show-timeline").addEventListener("click", () => {
+    $("timeline").scrollIntoView({ behavior: "smooth", block: "nearest" });
+  });
   $("inbox-filter").addEventListener("input", renderInbox);
   $("case-select").addEventListener("change", async () => {
     state.caseId = $("case-select").value;
@@ -993,6 +1280,19 @@ function bind() {
   $("evidence-save").addEventListener("click", () => saveEvidence());
   $("analyst-send").addEventListener("click", () => askAnalyst().catch((error) => toast(error.message)));
   $("analyst-tool").addEventListener("click", () => runSuggested().catch((error) => toast(error.message)));
+}
+
+async function controlRun(action) {
+  if (!state.runId) return;
+  await api(`/api/runs/${state.runId}/${action}`, { method: "POST", body: {} });
+  const run = await api(`/api/runs/${state.runId}`);
+  renderActivity(run);
+}
+
+function showEnhance(mode) {
+  const id = $("image-select").value;
+  if (!id) return;
+  $("forensics-extra").src = `/api/indications/${id}/enhance.png?mode=${mode}&t=${Date.now()}`;
 }
 
 async function uploadFile(file) {

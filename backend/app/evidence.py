@@ -44,6 +44,35 @@ def _msg(locale: str, he: str, en: str) -> str:
     return he if locale == "he" else en
 
 
+def _loose_iso(value: str) -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    if len(raw) >= 10 and raw[4] == "-" and raw[7] == "-":
+        return raw if "T" in raw else f"{raw[:10]}T00:00:00+00:00"
+    digits = "".join(ch for ch in raw if ch.isdigit())
+    if len(digits) >= 8:
+        year, month, day = digits[:4], digits[4:6], digits[6:8]
+        hour = digits[8:10] if len(digits) >= 10 else "00"
+        minute = digits[10:12] if len(digits) >= 12 else "00"
+        if year.startswith(("19", "20")):
+            return f"{year}-{month}-{day}T{hour}:{minute}:00+00:00"
+    return ""
+
+
+def _exif_iso(value: str) -> str:
+    raw = str(value or "").strip()
+    if len(raw) >= 10 and raw[4] == ":":
+        raw = raw[:4] + "-" + raw[5:7] + "-" + raw[8:]
+        raw = raw.replace(" ", "T", 1)
+        if len(raw) == 16:
+            raw += ":00"
+        if "T" in raw and "+" not in raw and not raw.endswith("Z"):
+            raw += "+00:00"
+        return raw
+    return _loose_iso(raw)
+
+
 def find_contradictions(db, case_id: str, locale: str = "he") -> list[dict]:
     evidence = db.list_evidence(case_id)
     indications = {row["id"]: row for row in db.list_indications(case_id)}
@@ -139,6 +168,37 @@ def find_contradictions(db, case_id: str, locale: str = "he") -> list[dict]:
                 ),
             )
 
+    # A shared name is not the same place. "Springfield" in two countries must
+    # not become a distance contradiction. Coordinates count when the parent is
+    # a domain, or when a located_at relation ties that exact entity to them.
+    relations = db.list_relations(case_id)
+    located: dict[tuple[str, str], set[str]] = defaultdict(set)
+    assigned: dict[str, set[str]] = defaultdict(set)
+    for rel in relations:
+        if rel.get("rel") != "located_at" or not rel.get("indication_id"):
+            continue
+        located[(rel["indication_id"], rel["src_entity"])].add(rel["dst_entity"])
+        assigned[rel["indication_id"]].add(rel["dst_entity"])
+
+    def _coord_values(eid: str, iid: str, etype: str) -> list[str]:
+        bound = located.get((iid, eid)) or set()
+        values = []
+        if bound:
+            for other in bound:
+                ent = entities.get(other)
+                if ent and ent["etype"] == "coordinate":
+                    values.append(ent["value"])
+            return values
+        if etype != "domain":
+            return []
+        for other in by_indication.get(iid, []):
+            if other in assigned.get(iid, set()):
+                continue
+            ent = entities.get(other)
+            if ent and ent["etype"] == "coordinate":
+                values.append(ent["value"])
+        return values
+
     # Coordinates tied to the same parent from different indications, far apart.
     for eid, iids in by_entity.items():
         entity = entities.get(eid)
@@ -146,10 +206,8 @@ def find_contradictions(db, case_id: str, locale: str = "he") -> list[dict]:
             continue
         coords = []
         for iid in iids:
-            for other in by_indication.get(iid, []):
-                ent = entities.get(other)
-                if ent and ent["etype"] == "coordinate":
-                    coords.append((ent["value"], iid))
+            for value in _coord_values(eid, iid, entity["etype"]):
+                coords.append((value, iid))
         unique = []
         seen_c = set()
         for value, iid in coords:
@@ -195,9 +253,15 @@ def build_graph(db, case_id: str) -> dict:
 
     mentions: dict[str, int] = defaultdict(int)
     by_indication: dict[str, list[str]] = defaultdict(list)
+    indications_for_entity: dict[str, list[str]] = defaultdict(list)
     for link in links:
         mentions[link["entity_id"]] += 1
         by_indication[link["indication_id"]].append(link["entity_id"])
+        indications_for_entity[link["entity_id"]].append(link["indication_id"])
+    evidence_for_indication: dict[str, list[str]] = defaultdict(list)
+    for item in evidence:
+        for source in item.get("sources") or []:
+            evidence_for_indication[source["indication_id"]].append(item["id"])
 
     ranked = sorted(entities, key=lambda e: (-mentions[e["id"]], _rank(e["etype"])))
     kept = ranked[:70]
@@ -208,6 +272,14 @@ def build_graph(db, case_id: str) -> dict:
             "type": e["etype"],
             "label": e["value"],
             "mentions": mentions[e["id"]],
+            "indication_ids": indications_for_entity[e["id"]][:12],
+            "evidence_ids": list(
+                dict.fromkeys(
+                    eid
+                    for iid in indications_for_entity[e["id"]]
+                    for eid in evidence_for_indication.get(iid, [])
+                )
+            )[:12],
         }
         for e in kept
     ]
@@ -255,6 +327,21 @@ def build_graph(db, case_id: str) -> dict:
         )
         for day in ((ind.get("meta") or {}).get("dates") or [])[:3]:
             timeline.append({"t": f"{day}T00:00:00+00:00", "label": ind["title"], "kind": "event_date", "ref": ind["id"]})
+        meta = ind.get("meta") or {}
+        exif_tags = ((meta.get("exif") or {}).get("tags") or {}) if isinstance(meta.get("exif"), dict) else {}
+        taken = exif_tags.get("DateTimeOriginal") or exif_tags.get("DateTime") or ""
+        taken_iso = _exif_iso(taken)
+        if taken_iso:
+            timeline.append({"t": taken_iso, "label": ind["title"], "kind": "exif", "ref": ind["id"]})
+        for row in (meta.get("rows") or [])[:8]:
+            if not isinstance(row, dict):
+                continue
+            stamp = row.get("timestamp") or row.get("not_before") or row.get("datetime") or row.get("file_date") or ""
+            iso = _loose_iso(stamp)
+            if not iso:
+                continue
+            kind = "certificate" if row.get("not_before") else "wayback" if row.get("timestamp") else "event_date"
+            timeline.append({"t": iso, "label": ind["title"], "kind": kind, "ref": ind["id"]})
     for item in evidence:
         timeline.append({"t": item["created_at"], "label": item["statement"][:80], "kind": "evidence", "ref": item["id"]})
     timeline = [row for row in timeline if row.get("t")]

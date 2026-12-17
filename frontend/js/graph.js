@@ -17,18 +17,37 @@ const COLORS = {
   hash: "#a89888",
 };
 
-export function renderGraph(container, graph) {
+export function renderGraph(container, graph, options = {}) {
   container.replaceChildren();
   container.style.direction = "ltr";
-  const nodes = (graph.nodes || []).map((node) => ({ ...node }));
-  if (!nodes.length) {
+  const all = (graph.nodes || []).map((node) => ({ ...node }));
+  if (!all.length) {
     const empty = document.createElement("p");
     empty.className = "empty";
     empty.textContent = "—";
     container.appendChild(empty);
     return;
   }
-  const types = [...new Set(nodes.map((node) => node.type))];
+  const types = [...new Set(all.map((node) => node.type))];
+  const active = new Set(options.types && options.types.size ? options.types : types);
+  const filters = document.createElement("div");
+  filters.className = "graph-filters";
+  for (const type of types) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "tiny";
+    button.textContent = type;
+    button.classList.toggle("active", active.has(type));
+    button.addEventListener("click", () => {
+      if (active.has(type) && active.size > 1) active.delete(type);
+      else active.add(type);
+      renderGraph(container, graph, { ...options, types: active });
+    });
+    filters.appendChild(button);
+  }
+  const nodes = all.filter((node) => active.has(node.type));
+  const viewport = document.createElement("div");
+  viewport.style.cssText = "height:calc(100% - 32px);overflow:hidden;cursor:grab;";
   const columns = new Map();
   for (const node of nodes) {
     if (!columns.has(node.type)) columns.set(node.type, []);
@@ -37,23 +56,29 @@ export function renderGraph(container, graph) {
   const colW = 188;
   const rowH = 46;
   let maxRows = 1;
-  types.forEach((type, index) => {
+  const shownTypes = [...columns.keys()];
+  shownTypes.forEach((type, index) => {
     columns.get(type).forEach((node, row) => {
       node.x = 16 + index * colW;
       node.y = 16 + row * rowH;
       maxRows = Math.max(maxRows, row + 1);
     });
   });
-  const width = Math.max(640, types.length * colW + 24);
+  const width = Math.max(640, shownTypes.length * colW + 24);
   const height = Math.max(280, maxRows * rowH + 24);
   const svg = svgEl("svg", { viewBox: `0 0 ${width} ${height}`, role: "img" });
-  svg.style.direction = "ltr";
+  const world = svgEl("g", {});
+  let scale = 1;
+  let panX = 0;
+  let panY = 0;
+  const apply = () => world.setAttribute("transform", `translate(${panX} ${panY}) scale(${scale})`);
+  apply();
   const byId = new Map(nodes.map((node) => [node.id, node]));
   for (const edge of graph.edges || []) {
     const a = byId.get(edge.source);
     const b = byId.get(edge.target);
     if (!a || !b) continue;
-    svg.appendChild(
+    world.appendChild(
       svgEl("line", {
         x1: a.x + 86,
         y1: a.y + 18,
@@ -61,11 +86,13 @@ export function renderGraph(container, graph) {
         y2: b.y + 18,
         stroke: edge.rel === "claimed_by_leak_site" ? "#e47a5a" : "#3d4c52",
         "stroke-width": 1.2,
+        "data-a": edge.source,
+        "data-b": edge.target,
       }),
     );
   }
   for (const node of nodes) {
-    const group = svgEl("g", {});
+    const group = svgEl("g", { style: "cursor:pointer" });
     group.appendChild(
       svgEl("rect", {
         x: node.x,
@@ -78,54 +105,81 @@ export function renderGraph(container, graph) {
       }),
     );
     const label = svgEl("text", { x: node.x + 8, y: node.y + 15, class: "node-label" });
-    label.setAttribute("text-anchor", "start");
-    label.textContent = trim(node.label, 20);
+    label.textContent = trim(node.label, 22);
     const kind = svgEl("text", { x: node.x + 8, y: node.y + 28, class: "node-label" });
-    kind.setAttribute("text-anchor", "start");
     kind.textContent = node.type;
     kind.setAttribute("fill", "#84796c");
-    group.appendChild(label);
-    group.appendChild(kind);
-    group.addEventListener("click", () => {
-      for (const line of svg.querySelectorAll("line")) {
-        const hits = line.getAttribute("x1") == node.x + 86 || line.getAttribute("x2") == node.x + 86;
+    group.append(label, kind);
+    group.addEventListener("click", (event) => {
+      event.stopPropagation();
+      for (const line of world.querySelectorAll("line")) {
+        const hits = line.getAttribute("data-a") === node.id || line.getAttribute("data-b") === node.id;
         line.setAttribute("stroke", hits ? "#e2b15a" : "#3d4c52");
+        line.setAttribute("stroke-width", hits ? "2.4" : "1.2");
       }
+      if (options.onSelect) options.onSelect(node);
     });
-    svg.appendChild(group);
+    world.appendChild(group);
   }
-  container.appendChild(svg);
+  svg.appendChild(world);
+  viewport.appendChild(svg);
+  viewport.addEventListener("wheel", (event) => {
+    event.preventDefault();
+    const next = event.deltaY < 0 ? scale * 1.08 : scale / 1.08;
+    scale = Math.min(2.6, Math.max(0.45, next));
+    apply();
+  }, { passive: false });
+  let drag = null;
+  viewport.addEventListener("pointerdown", (event) => {
+    drag = { x: event.clientX, y: event.clientY, panX, panY };
+    viewport.setPointerCapture(event.pointerId);
+  });
+  viewport.addEventListener("pointermove", (event) => {
+    if (!drag) return;
+    panX = drag.panX + (event.clientX - drag.x);
+    panY = drag.panY + (event.clientY - drag.y);
+    apply();
+  });
+  viewport.addEventListener("pointerup", () => {
+    drag = null;
+  });
+  container.append(filters, viewport);
 }
 
 export function renderTimeline(container, items) {
   container.replaceChildren();
-  const usable = (items || []).filter((item) => item.t).slice(0, 24);
-  if (!usable.length) return;
-  const times = usable.map((item) => Date.parse(item.t)).filter((value) => !Number.isNaN(value));
-  if (!times.length) return;
-  const min = Math.min(...times);
-  const max = Math.max(...times);
-  const span = Math.max(1, max - min);
-  const shown = usable.filter((_, index) => index % Math.ceil(usable.length / 8) === 0).slice(0, 8);
-  shown.forEach((item, index) => {
-    const t = Date.parse(item.t);
-    if (Number.isNaN(t)) return;
-    const tick = document.createElement("div");
-    tick.className = "tick";
-    const ratio = shown.length === 1 ? 0 : index / (shown.length - 1);
-    tick.style.insetInlineStart = `${Math.min(82, ratio * 82)}%`;
-    const dot = document.createElement("i");
-    const label = document.createElement("span");
-    label.textContent = `${item.t.slice(0, 10)} ${trim(item.label || "", 22)}`;
-    tick.append(dot, label);
-    if (index % 2) tick.style.top = "38px";
-    container.appendChild(tick);
-  });
+  const usable = (items || []).filter((item) => item.t);
+  if (!usable.length) {
+    const empty = document.createElement("p");
+    empty.className = "empty";
+    empty.textContent = "—";
+    container.appendChild(empty);
+    return;
+  }
+  const sorted = [...usable].sort((a, b) => String(a.t).localeCompare(String(b.t)));
+  for (const item of sorted.slice(0, 40)) {
+    const card = document.createElement("article");
+    card.className = "timeline-card";
+    const kind = document.createElement("div");
+    kind.className = "kind";
+    kind.textContent = item.kind || "";
+    const text = document.createElement("div");
+    text.textContent = `${String(item.t).replace("T", " ").slice(0, 16)} · ${item.label || ""}`;
+    card.append(kind, text);
+    if (item.ref && optionsClick) {
+      card.dataset.ref = item.ref;
+    }
+    container.appendChild(card);
+  }
+}
+
+function optionsClick() {
+  return false;
 }
 
 function svgEl(name, attrs) {
   const node = document.createElementNS("http://www.w3.org/2000/svg", name);
-  for (const [key, value] of Object.entries(attrs)) node.setAttribute(key, value);
+  for (const [key, value] of Object.entries(attrs)) node.setAttribute(key, String(value));
   return node;
 }
 

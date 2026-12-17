@@ -12,6 +12,7 @@ from backend.app.config import SEC_USER_AGENT
 from backend.app.parsers import (
     parse_crtsh,
     parse_edgar,
+    parse_eu_sanctions,
     parse_gleif,
     parse_ofac_csv,
     parse_openalex,
@@ -25,6 +26,8 @@ _OFAC_URLS = (
     "https://sanctionslistservice.ofac.treas.gov/api/PublicationPreview/exports/SDN.CSV",
     "https://www.treasury.gov/ofac/downloads/sdn.csv",
 )
+_EU_URL = "https://webgate.ec.europa.eu/fsd/fsf/public/files/csvFullSanctionsList/content?token=dG9rZW4tMjAxNw"
+_EU_BUNDLE = Path(__file__).resolve().parents[1] / "eu_fsf_cache.csv"
 
 
 async def crtsh_search(args: dict, ctx):
@@ -269,6 +272,28 @@ async def _load_ofac(ctx) -> tuple[list[dict], str]:
     return parse_ofac_csv(text), note
 
 
+async def _load_eu(ctx) -> tuple[list[dict], str]:
+    cache_file = Path(ctx.data_dir) / "cache" / "eu-fsf.csv"
+    stamp = cache_file.with_suffix(".stamp")
+    fresh = cache_file.exists() and stamp.exists() and (time.time() - stamp.stat().st_mtime) < 86400
+    note = "cache"
+    if not fresh:
+        resp = await ctx.http.request("GET", _EU_URL, timeout=40, max_bytes=40_000_000, cache_ttl=0, min_interval=0.4)
+        if resp.ok and resp.content and b"," in resp.content[:4000] or (resp.ok and resp.content and b";" in resp.content[:4000]):
+            cache_file.write_bytes(resp.content)
+            stamp.write_text(str(time.time()), encoding="utf-8")
+            note = "eu-fsf"
+        elif cache_file.exists():
+            note = "stale-cache"
+        elif _EU_BUNDLE.exists():
+            cache_file.write_bytes(_EU_BUNDLE.read_bytes())
+            note = "local-cache"
+        else:
+            raise RuntimeError(resp.error or f"HTTP {resp.status}")
+    text = _decode_csv(cache_file.read_bytes())
+    return parse_eu_sanctions(text), note
+
+
 async def sanctions_search(args: dict, ctx):
     query = require(args, "query")
     if not query:
@@ -285,6 +310,14 @@ async def sanctions_search(args: dict, ctx):
             notes.append("OFAC names are published in Latin script; a Hebrew query may not match a Latin alias.")
     except Exception as exc:  # noqa: BLE001
         notes.append(f"OFAC: {exc}")
+    try:
+        eu_rows, eu_source = await _load_eu(ctx)
+        hits = search_ofac(eu_rows, query)
+        for hit in hits:
+            rows.append({**hit, "source": "EU FSF", "sdn_type": hit.get("subject_type") or ""})
+        notes.append(f"EU FSF via {eu_source}: {len(hits)} hits")
+    except Exception as exc:  # noqa: BLE001
+        notes.append(f"EU FSF: {exc}")
     key = (ctx.settings.get("opensanctions_key") or "").strip()
     if key:
         resp = await ctx.http.request(
@@ -306,8 +339,8 @@ async def sanctions_search(args: dict, ctx):
         else:
             notes.append(f"OpenSanctions HTTP {resp.status or resp.error}")
     else:
-        notes.append("OpenSanctions skipped: no API key in Settings. OFAC SDN is the keyless list.")
-    if not rows and notes and notes[0].startswith("OFAC:") and not key:
+        notes.append("OpenSanctions skipped: no API key in Settings. OFAC SDN and the EU list are the keyless sources.")
+    if not rows and all(note.split(":", 1)[0] in {"OFAC", "EU FSF", "OpenSanctions"} and "hits" not in note for note in notes):
         return fail_result("sanctions_search", "; ".join(notes))
     entities = []
     for row in rows:
@@ -370,7 +403,7 @@ TOOLS = [
         group="deep",
         title_he="סנקציות ורשימות מעקב",
         title_en="Sanctions and watchlists",
-        description="Search the keyless OFAC SDN list, and OpenSanctions when an API key is configured.",
+        description="Search the keyless OFAC SDN list and the EU financial sanctions list, plus OpenSanctions when an API key is configured.",
         parameters={"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"], "additionalProperties": False},
         fn=sanctions_search,
     ),

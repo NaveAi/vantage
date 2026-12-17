@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
+
+# Keep the test suite off the live DuckDuckGo client. The cascade still runs.
+os.environ.setdefault("VANTAGE_DISABLE_DDGS", "1")
 
 import pytest
 

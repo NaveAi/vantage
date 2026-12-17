@@ -29,6 +29,8 @@ _OVERPASS_PRESETS = {
     "cafe": {"amenity": "cafe"},
     "water": {"natural": "water"},
     "park": {"leisure": "park"},
+    "government": {"office": "government"},
+    "square": {"place": "square"},
 }
 
 _OVERPASS_HEBREW = {
@@ -46,6 +48,9 @@ _OVERPASS_HEBREW = {
     "מגדל": "tower",
     "שדה תעופה": "airport",
     "פארק": "park",
+    "בניין ממשלתי": "government",
+    "בנין ממשלתי": "government",
+    "כיכר": "square",
 }
 
 _NEAR_SPLIT = re.compile(r"\bnear\b|ליד|בסמוך ל|קרוב ל", re.IGNORECASE)
@@ -825,6 +830,9 @@ def overpass_layers(query: str) -> list[dict]:
     text = (query or "").strip()
     if not text:
         raise ValueError("empty overpass query")
+    if "=" not in text:
+        text = text.replace("/", " ליד ")
+        text = re.sub(r"\s+או\s+", " ליד ", text)
     parts = [part.strip() for part in _NEAR_SPLIT.split(text) if part.strip()]
     layers = []
     for part in parts:
@@ -939,6 +947,154 @@ def gibs_descriptor(day: str) -> dict:
         "max_zoom": 9,
         "attribution": "NASA GIBS / MODIS Terra",
     }
+
+
+def parse_google_news_rss(xml_text: str) -> list[dict]:
+    import xml.etree.ElementTree as ET
+
+    rows = []
+    try:
+        root = ET.fromstring(xml_text or "")
+    except ET.ParseError:
+        return []
+    for item in root.iter("item"):
+        title = (item.findtext("title") or "").strip()
+        link = (item.findtext("link") or "").strip()
+        snippet = (item.findtext("description") or "").strip()
+        if snippet:
+            snippet = BeautifulSoup(snippet, "html.parser").get_text(" ", strip=True)
+        published = (item.findtext("pubDate") or "").strip()
+        if not link.startswith("http"):
+            continue
+        rows.append(
+            {
+                "title": sanitize_text(title, 180) or link,
+                "url": link,
+                "snippet": sanitize_text(snippet, 400),
+                "published": published,
+                "engine": "google_news",
+            }
+        )
+        if len(rows) >= 8:
+            break
+    return rows
+
+
+def parse_gdelt_articles(payload: dict) -> list[dict]:
+    rows = []
+    for item in (payload or {}).get("articles") or []:
+        if not isinstance(item, dict):
+            continue
+        url = item.get("url") or ""
+        if not str(url).startswith("http"):
+            continue
+        rows.append(
+            {
+                "title": sanitize_text(item.get("title") or url, 180),
+                "url": url,
+                "snippet": sanitize_text(item.get("seendate") or item.get("domain") or "", 240),
+                "domain": item.get("domain") or "",
+                "published": item.get("seendate") or "",
+                "engine": "gdelt",
+            }
+        )
+        if len(rows) >= 8:
+            break
+    return rows
+
+
+def parse_photon(payload: dict) -> list[dict]:
+    rows = []
+    for feature in (payload or {}).get("features") or []:
+        if not isinstance(feature, dict):
+            continue
+        coords = (feature.get("geometry") or {}).get("coordinates") or []
+        if not isinstance(coords, (list, tuple)) or len(coords) < 2:
+            continue
+        try:
+            lon, lat = float(coords[0]), float(coords[1])
+        except (TypeError, ValueError):
+            continue
+        if not valid_lat_lon(lat, lon):
+            continue
+        props = feature.get("properties") or {}
+        parts = [props.get("name"), props.get("street"), props.get("city"), props.get("state"), props.get("country")]
+        display = ", ".join(str(part) for part in parts if part)
+        rows.append(
+            {
+                "lat": lat,
+                "lon": lon,
+                "display_name": display or props.get("name") or f"{lat:.5f}, {lon:.5f}",
+                "type": props.get("osm_value") or props.get("type") or "",
+            }
+        )
+        if len(rows) >= 6:
+            break
+    return rows
+
+
+def parse_reddit_rss(xml_text: str) -> list[dict]:
+    import xml.etree.ElementTree as ET
+
+    rows = []
+    try:
+        root = ET.fromstring(xml_text or "")
+    except ET.ParseError:
+        return []
+    for item in root.iter("item"):
+        title = (item.findtext("title") or "").strip()
+        link = (item.findtext("link") or "").strip()
+        author = (item.findtext("author") or item.findtext("{http://purl.org/dc/elements/1.1/}creator") or "").strip()
+        snippet = (item.findtext("description") or "").strip()
+        if snippet:
+            snippet = BeautifulSoup(snippet, "html.parser").get_text(" ", strip=True)
+        if not title and not link:
+            continue
+        rows.append(
+            {
+                "title": sanitize_text(title, 180) or link,
+                "url": link,
+                "author": author.replace("/u/", "").strip(),
+                "excerpt": sanitize_text(snippet, 300),
+                "engine": "reddit_rss",
+            }
+        )
+        if len(rows) >= 8:
+            break
+    return rows
+
+
+def parse_eu_sanctions(text: str) -> list[dict]:
+    sample = (text or "")[:2000]
+    delimiter = ";" if sample.count(";") > sample.count(",") else ","
+    reader = csv.DictReader(io.StringIO(text or ""), delimiter=delimiter)
+    rows = []
+    seen = set()
+    for raw in reader:
+        if not raw:
+            continue
+        lowered = {(key or "").strip(): (value or "").strip() for key, value in raw.items()}
+        name = (
+            lowered.get("NameAlias_WholeName")
+            or lowered.get("whole_name")
+            or lowered.get("name")
+            or lowered.get("Naal_wholename")
+            or ""
+        ).strip()
+        if not name:
+            continue
+        key = name.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        rows.append(
+            {
+                "name": name,
+                "subject_type": lowered.get("Entity_SubjectType") or lowered.get("subject_type") or "",
+                "programme": lowered.get("Entity_Regulation_Programme") or lowered.get("programme") or "EU-FSF",
+            }
+        )
+    return rows
 
 
 def looks_binary(content: bytes) -> bool:

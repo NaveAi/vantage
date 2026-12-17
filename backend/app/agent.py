@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 
+from backend.app.controls import ensure_control, guard, stop_sentence
 from backend.app.extract import classify_lead
 from backend.app.ingest import store_tool_result
 from backend.app.llm import Decision, LLMClient
@@ -131,9 +133,9 @@ class FallbackPlanner:
         shown = clip(value, 80)
         if self.locale == "he":
             label = _KIND_HE.get(kind, kind)
-            return f"הקצה מסוג {label} ({shown}). השלב הבא: {tool}."
+            return f"בודק {label} «{shown}» באמצעות {tool}."
         label = _KIND_EN.get(kind, kind)
-        return f"Clue type {label} ({shown}). Next step: {tool}."
+        return f"Checking {label} “{shown}” with {tool}."
 
 
 def system_prompt(locale: str) -> str:
@@ -181,6 +183,105 @@ def _brief(lead: str, step: int, budget: int, pivots: list[str], history: list[s
     return "\n".join(lines)
 
 
+def _pause_note(db, run_id: str, locale: str, resumed: bool) -> None:
+    if resumed:
+        text = "הריצה חודשה." if locale == "he" else "Run resumed."
+        kind = "resumed"
+    else:
+        text = "הריצה הושהתה." if locale == "he" else "Run paused."
+        kind = "paused"
+    db.add_event(run_id, kind, reasoning=text)
+    db.set_run_status(run_id, "running" if resumed else "paused")
+
+
+def _remember(planner, blocked, pivots_seen, result) -> None:
+    if result.blocked_onions:
+        blocked.update(result.blocked_onions)
+    for item in result.pivots or []:
+        kind = item.get("kind") or "query"
+        value = str(item.get("value") or "")
+        if not value:
+            continue
+        if kind == "onion" and _blocked("onion_fetch", {"url": value}, blocked):
+            continue
+        planner.add_clue(kind, value)
+        pivots_seen.append(f"{kind}:{clip(value, 80)}")
+
+
+def _record(db, run_id, case_id, state, planner, blocked, pivots_seen, history, item, result, locale: str) -> None:
+    tool, args, reasoning, source = item
+    db.add_event(run_id, "tool_call", tool=tool, args=args, reasoning=reasoning)
+    preview = clip(result.summary or result.error or "", 280)
+    db.add_event(run_id, "tool_result", tool=tool, args=args, reasoning=source, preview=preview, ok=result.ok)
+    history.append(f"- {tool}: {wrap_untrusted(preview, 400)}")
+    if result.ok:
+        store_tool_result(db, case_id, result, run_id=run_id, origin="agent", data_dir=state.data_dir)
+        _remember(planner, blocked, pivots_seen, result)
+        if result.pivots:
+            from collections import Counter
+
+            counts = Counter((item.get("kind") or "query") for item in result.pivots[:8])
+            if locale == "he":
+                names = {"url": "כתובות", "domain": "דומיינים", "ip": "כתובות IP", "query": "שאילתות", "onion": "כתובות onion"}
+                sentence = "נפתחו קצוות חדשים: " + ", ".join(f"{count} {names.get(kind, kind)}" for kind, count in counts.items()) + "."
+            else:
+                sentence = "New leads: " + ", ".join(f"{count} {kind}" for kind, count in counts.items()) + "."
+            db.add_event(run_id, "pivot", tool=tool, reasoning=sentence)
+
+
+async def _pick_llm(db, run_id, llm, planner, run, step, pivots, history, groups, locale, blocked):
+    for _ in range(6):
+        candidate = await _choose(llm, planner, run, step, pivots, history, groups, locale, blocked)
+        if candidate is None:
+            return None
+        tool, args, reasoning, source = candidate
+        if _blocked(tool, args, blocked):
+            planner.mark(tool, args)
+            db.add_event(
+                run_id,
+                "blocked",
+                tool=tool,
+                args=args,
+                reasoning=(
+                    "כתובת onion של אתר דלף נשמרה כטענה ולא נשלפה."
+                    if locale == "he"
+                    else "Leak-site onion claim was stored and not fetched."
+                ),
+                ok=False,
+            )
+            continue
+        planner.mark(tool, args)
+        return (tool, args, reasoning, source)
+    return None
+
+
+def _take_wave(db, run_id, planner, room: int, blocked: set[str], locale: str) -> list[tuple]:
+    batch = []
+    skips = 0
+    while len(batch) < min(4, room) and skips < 8:
+        nxt = planner.next()
+        if nxt is None:
+            break
+        tool, args, why = nxt
+        if _blocked(tool, args, blocked):
+            skips += 1
+            db.add_event(
+                run_id,
+                "blocked",
+                tool=tool,
+                args=args,
+                reasoning=(
+                    "כתובת onion של אתר דלף נשמרה כטענה ולא נשלפה."
+                    if locale == "he"
+                    else "Leak-site onion claim was stored and not fetched."
+                ),
+                ok=False,
+            )
+            continue
+        batch.append((tool, args, why, "fallback"))
+    return batch
+
+
 async def execute_run(state, run_id: str) -> None:
     db = state.db
     run = db.get_run(run_id)
@@ -203,86 +304,52 @@ async def execute_run(state, run_id: str) -> None:
         resolver=state.resolver,
         locale=locale,
     )
+    control = ensure_control(state, run_id)
+    use_llm = llm is not None and llm.configured()
     db.set_run_status(run_id, "running")
+    stop_code = None
     try:
         steps_done = 0
+
+        def on_pause():
+            _pause_note(db, run_id, locale, False)
+
+        def on_resume():
+            _pause_note(db, run_id, locale, True)
+
         while steps_done < run["budget"]:
-            chosen = None
-            for _ in range(6):
-                candidate = await _choose(llm, planner, run, steps_done, pivots_seen, history, groups, locale, blocked)
-                if candidate is None:
-                    chosen = None
-                    break
-                tool, args, reasoning, source = candidate
-                if _blocked(tool, args, blocked):
-                    planner.mark(tool, args)
-                    db.add_event(
-                        run_id,
-                        "blocked",
-                        tool=tool,
-                        args=args,
-                        reasoning=(
-                            "כתובת onion של אתר דלף נשמרה כטענה ולא נשלפה."
-                            if locale == "he"
-                            else "Leak-site onion claim was stored and not fetched."
-                        ),
-                        ok=False,
-                    )
-                    continue
-                chosen = (tool, args, reasoning, source)
+            stop_code = await guard(control, on_pause, on_resume)
+            if stop_code:
                 break
-            if chosen is None:
-                db.add_event(
-                    run_id,
-                    "done",
-                    reasoning="אין עוד צעדי ליקוט רלוונטיים." if locale == "he" else "No further collection steps.",
-                )
+            if use_llm:
+                chosen = await _pick_llm(db, run_id, llm, planner, run, steps_done, pivots_seen, history, groups, locale, blocked)
+                batch = [chosen] if chosen else []
+            else:
+                batch = _take_wave(db, run_id, planner, run["budget"] - steps_done, blocked, locale)
+            if not batch:
+                stop_code = "empty"
                 break
-            tool, args, reasoning, source = chosen
-            planner.mark(tool, args)
-            db.add_event(run_id, "tool_call", tool=tool, args=args, reasoning=reasoning)
-            result = await run_tool(tool, args, ctx)
-            preview = clip(result.summary or result.error or result.text, 1200)
-            db.add_event(
-                run_id,
-                "tool_result",
-                tool=tool,
-                args=args,
-                reasoning=source,
-                preview=preview,
-                ok=result.ok,
-            )
-            history.append(f"- {tool}: {wrap_untrusted(preview, 400)}")
-            if result.blocked_onions:
-                blocked.update(result.blocked_onions)
-            if result.ok:
-                stored = store_tool_result(db, run["case_id"], result, run_id=run_id, origin="agent", data_dir=state.data_dir)
-                if stored and not stored.get("duplicate"):
-                    pass
-                for item in result.pivots or []:
-                    kind = item.get("kind") or "query"
-                    value = str(item.get("value") or "")
-                    if not value:
-                        continue
-                    if kind == "onion" and _blocked("onion_fetch", {"url": value}, blocked):
-                        continue
-                    planner.add_clue(kind, value)
-                    pivots_seen.append(f"{kind}:{clip(value, 80)}")
-                if result.pivots:
-                    db.add_event(
-                        run_id,
-                        "pivot",
-                        tool=tool,
-                        reasoning=", ".join(f"{p.get('kind')}:{clip(str(p.get('value')), 60)}" for p in result.pivots[:6]),
-                    )
-            steps_done += 1
+
+            async def _invoke(item, _ctx=ctx):
+                tool, args, _reasoning, _source = item
+                return item, await run_tool(tool, args, _ctx)
+
+            outcomes = await asyncio.gather(*(_invoke(item) for item in batch))
+            for item, result in outcomes:
+                _record(db, run_id, run["case_id"], state, planner, blocked, pivots_seen, history, item, result, locale)
+                steps_done += 1
         else:
-            db.add_event(
-                run_id,
-                "done",
-                reasoning="תקציב הצעדים מוצה." if locale == "he" else "Step budget exhausted.",
-            )
-        db.set_run_status(run_id, "completed")
+            stop_code = "budget"
+        if not stop_code:
+            stop_code = "budget"
+        extra = max(0, len(pivots_seen) - 1)
+        if locale == "he":
+            synthesis = f"סוכמו {steps_done} צעדים. נפתחו {extra} קצוות להמשך."
+        else:
+            synthesis = f"Summarized {steps_done} steps. {extra} follow-up leads were opened."
+        db.add_event(run_id, "synthesis", reasoning=synthesis)
+        db.add_event(run_id, "done", reasoning=stop_sentence(stop_code, locale))
+        db.set_run_status(run_id, "stopped" if stop_code == "stopped" else "completed")
     except Exception as exc:  # noqa: BLE001
         db.add_event(run_id, "error", reasoning=f"{type(exc).__name__}: {exc}", ok=False)
         db.set_run_status(run_id, "failed", error=f"{type(exc).__name__}: {exc}")
